@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="独立会议室服务管理控制台">
+  <title>会议室服务 · 管理控制台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">MR</div>
+        <div>
+          <strong>Meeting Room</strong>
+          <span>任务编排控制台</span>
+        </div>
+      </div>
+
+      <section class="connection-panel panel-dark" aria-labelledby="connection-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">控制面连接</p>
+            <h2 id="connection-title">本地服务</h2>
+          </div>
+          <span id="connection-dot" class="status-dot status-dot-muted" title="尚未检查"></span>
+        </div>
+        <label class="field-label" for="dispatcher-token">调度方 Token</label>
+        <div class="token-field">
+          <input id="dispatcher-token" type="password" autocomplete="off" placeholder="输入 Bearer token">
+          <button id="toggle-token" class="icon-button" type="button" aria-label="显示或隐藏 Token">显示</button>
+        </div>
+        <div class="connection-actions">
+          <button id="save-token" class="button button-primary button-small" type="button">连接</button>
+          <button id="refresh-all" class="button button-ghost button-small" type="button">刷新</button>
+        </div>
+        <p id="connection-message" class="muted-text">GET 接口无需 Token；角色概览和写操作需要调度方 Token。</p>
+      </section>
+
+      <nav class="sidebar-nav" aria-label="主导航">
+        <button id="nav-dashboard" class="sidebar-nav-link active" type="button">会议室</button>
+        <button id="nav-config" class="sidebar-nav-link" type="button">角色与启动配置</button>
+      </nav>
+
+      <div class="sidebar-heading">
+        <div>
+          <p class="eyebrow">工作空间</p>
+          <h2>会议室</h2>
+        </div>
+        <button id="new-room-shortcut" class="icon-button icon-button-light" type="button" aria-label="新建会议室">＋</button>
+      </div>
+      <div id="room-list" class="room-list" aria-live="polite"></div>
+      <div id="room-list-empty" class="empty-state empty-state-sidebar hidden">
+        <span class="empty-icon">⌂</span>
+        <strong>还没有会议室</strong>
+        <span>创建一个会议室开始编排任务。</span>
+      </div>
+
+      <div class="sidebar-footer">
+        <span class="version-label">MVP · Python 3.11+</span>
+        <a href="/healthz" target="_blank" rel="noreferrer">健康检查 ↗</a>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">运营总览</p>
+          <h1>管理控制台</h1>
+        </div>
+        <div class="topbar-actions">
+          <div id="service-status" class="service-status service-status-loading">
+            <span class="status-dot"></span>
+            <span>检查服务中…</span>
+          </div>
+          <button id="drain-service" class="button button-danger-outline" type="button">排空服务</button>
+        </div>
+      </header>
+
+      <div id="global-error" class="alert alert-error hidden" role="alert"></div>
+
+      <section class="metric-grid" aria-label="服务概览">
+        <article class="metric-card metric-card-blue">
+          <div class="metric-icon">⌂</div>
+          <div>
+            <span class="metric-label">会议室</span>
+            <strong id="metric-rooms">—</strong>
+          </div>
+          <span class="metric-caption">全部空间</span>
+        </article>
+        <article class="metric-card metric-card-violet">
+          <div class="metric-icon">▣</div>
+          <div>
+            <span class="metric-label">任务总数</span>
+            <strong id="metric-tasks">—</strong>
+          </div>
+          <span id="metric-tasks-caption" class="metric-caption">当前会议室</span>
+        </article>
+        <article class="metric-card metric-card-amber">
+          <div class="metric-icon">◷</div>
+          <div>
+            <span class="metric-label">进行中</span>
+            <strong id="metric-running">—</strong>
+          </div>
+          <span class="metric-caption">ASSIGNED · RUNNING</span>
+        </article>
+        <article class="metric-card metric-card-green">
+          <div class="metric-icon">✦</div>
+          <div>
+            <span class="metric-label">在线角色</span>
+            <strong id="metric-roles">—</strong>
+          </div>
+          <span class="metric-caption">需要 Token 查看</span>
+        </article>
+      </section>
+
+      <section id="room-workspace" class="workspace hidden">
+        <div class="workspace-header">
+          <div class="room-title-block">
+            <span id="room-status-badge" class="status-badge">OPEN</span>
+            <div>
+              <h2 id="selected-room-name">会议室</h2>
+              <p id="selected-room-id" class="mono muted-text"></p>
+            </div>
+          </div>
+          <div class="workspace-actions">
+            <button id="refresh-room" class="button button-secondary" type="button">刷新会议室</button>
+            <button id="close-room" class="button button-danger" type="button">关闭会议室</button>
+          </div>
+        </div>
+        <div id="room-meta" class="room-meta"></div>
+
+        <div class="room-insights-grid">
+          <section class="panel notes-panel">
+            <div class="panel-header compact">
+              <div>
+                <p class="eyebrow">会议产出</p>
+                <h3>会议纪要</h3>
+              </div>
+              <span class="panel-hint">来自 metadata 或任务结果</span>
+            </div>
+            <div id="meeting-notes" class="meeting-notes hidden"></div>
+            <div id="meeting-notes-empty" class="empty-state compact-empty">
+              <span class="empty-icon">✎</span>
+              <strong>暂无纪要</strong>
+              <span>任务结果中出现 summary、minutes 或 meeting_notes 后会显示在这里。</span>
+            </div>
+          </section>
+
+          <section class="panel leaderboard-panel">
+            <div class="panel-header compact">
+              <div>
+                <p class="eyebrow">任务调度</p>
+                <h3>任务榜</h3>
+              </div>
+              <span id="task-leaderboard-count" class="panel-hint">—</span>
+            </div>
+            <div id="task-leaderboard" class="task-leaderboard"></div>
+            <div id="task-leaderboard-empty" class="empty-state compact-empty hidden">
+              <span class="empty-icon">▣</span>
+              <strong>暂无任务</strong>
+              <span>创建任务后会按优先级、状态和更新时间排序。</span>
+            </div>
+          </section>
+        </div>
+
+        <div class="content-grid">
+          <section class="panel task-panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">执行队列</p>
+                <h3>任务</h3>
+              </div>
+              <button id="new-task" class="button button-primary" type="button">＋ 新建任务</button>
+            </div>
+            <div class="toolbar">
+              <label class="search-box">
+                <span aria-hidden="true">⌕</span>
+                <input id="task-search" type="search" placeholder="搜索任务 ID、角色或能力" autocomplete="off">
+              </label>
+              <select id="task-state-filter" aria-label="按状态筛选任务">
+                <option value="ALL">全部状态</option>
+                <option value="READY">READY</option>
+                <option value="ASSIGNED">ASSIGNED</option>
+                <option value="RUNNING">RUNNING</option>
+                <option value="WAITING_CHILDREN">WAITING_CHILDREN</option>
+                <option value="SUCCEEDED">SUCCEEDED</option>
+                <option value="FAILED">FAILED</option>
+                <option value="CANCELLED">CANCELLED</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>任务</th>
+                    <th>状态</th>
+                    <th>对话 ID</th>
+                    <th>能力</th>
+                    <th>尝试</th>
+                    <th>更新时间</th>
+                    <th><span class="sr-only">操作</span></th>
+                  </tr>
+                </thead>
+                <tbody id="task-table-body"></tbody>
+              </table>
+              <div id="task-empty" class="empty-state hidden">
+                <span class="empty-icon">▣</span>
+                <strong>暂无匹配任务</strong>
+                <span>可以新建任务，或调整筛选条件。</span>
+              </div>
+            </div>
+          </section>
+
+          <aside class="right-column">
+            <section class="panel quick-panel">
+              <div class="panel-header compact">
+                <div>
+                  <p class="eyebrow">实时状态</p>
+                  <h3>角色</h3>
+                </div>
+                <button id="refresh-roles" class="icon-button" type="button" aria-label="刷新角色">↻</button>
+              </div>
+              <div id="role-list" class="role-list"></div>
+              <div id="role-empty" class="empty-state hidden">
+                <strong>暂无角色数据</strong>
+                <span>输入调度方 Token 后查看角色状态。</span>
+              </div>
+            </section>
+            <section class="panel room-members-panel">
+              <div class="panel-header compact">
+                <div>
+                  <p class="eyebrow">会议室边界</p>
+                  <h3>本室成员</h3>
+                </div>
+                <span id="room-member-count" class="panel-hint">—</span>
+              </div>
+              <div id="room-member-list" class="room-member-list"></div>
+              <div id="room-member-empty" class="empty-state compact-empty hidden">
+                <strong>尚未邀请角色</strong>
+                <span>创建会议室时可以选择角色，角色入会后才能接收本室任务。</span>
+              </div>
+            </section>
+            <section class="panel room-info-panel">
+              <div class="panel-header compact">
+                <div>
+                  <p class="eyebrow">可靠性</p>
+                  <h3>会议室信息</h3>
+                </div>
+              </div>
+              <dl class="info-list">
+                <div><dt>发起 Chat</dt><dd id="room-initiated-chat" class="mono">—</dd></div>
+                <div><dt>创建时间</dt><dd id="room-created-at">—</dd></div>
+                <div><dt>更新时间</dt><dd id="room-updated-at">—</dd></div>
+                <div><dt>关闭期限</dt><dd id="room-close-deadline">—</dd></div>
+              </dl>
+            </section>
+          </aside>
+        </div>
+
+        <section class="panel steps-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">进行到哪一步</p>
+              <h3>会议步骤流</h3>
+            </div>
+            <span id="steps-hint" class="panel-hint">来自事件审计</span>
+          </div>
+          <div id="steps-list" class="steps-list"></div>
+          <div id="steps-empty" class="empty-state hidden"><strong>暂无步骤</strong><span>会议室的创建、邀请、派发与结果事件会汇总为步骤流。</span></div>
+        </section>
+
+        <section class="panel events-panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">可追溯审计</p>
+              <h3>最近事件</h3>
+            </div>
+            <button id="refresh-events" class="button button-secondary" type="button">刷新事件</button>
+          </div>
+          <div id="event-list" class="event-list"></div>
+          <div id="event-empty" class="empty-state hidden"><strong>暂无事件</strong><span>会议室的状态变化会显示在这里。</span></div>
+        </section>
+      </section>
+
+      <section id="no-room-state" class="welcome-state">
+        <div class="welcome-orb">MR</div>
+        <p class="eyebrow">准备就绪</p>
+        <h2>建立你的第一个会议室</h2>
+        <p>会议室是任务、角色租约和事件审计的隔离边界。创建后即可从这里派发与观察任务。</p>
+        <button id="new-room-empty" class="button button-primary" type="button">＋ 新建会议室</button>
+      </section>
+
+      <section id="config-workspace" class="workspace hidden">
+        <div class="workspace-header">
+          <div class="room-title-block">
+            <span class="status-badge">CONFIG</span>
+            <div>
+              <h2>角色与启动配置</h2>
+              <p id="config-subtitle" class="mono muted-text">角色会话的启动方式与绑定</p>
+            </div>
+          </div>
+          <div class="workspace-actions">
+            <button id="refresh-config" class="button button-secondary" type="button">刷新</button>
+          </div>
+        </div>
+
+        <div class="config-grid">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <p class="eyebrow">启动配置</p>
+                <h3>launch_configs</h3>
+              </div>
+              <button id="new-launch-config" class="button button-primary" type="button">＋ 新增配置</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>方式</th>
+                    <th>模型</th>
+                    <th>思考强度</th>
+                    <th>默认</th>
+                    <th>绑定角色</th>
+                    <th><span class="sr-only">操作</span></th>
+                  </tr>
+                </thead>
+                <tbody id="launch-config-body"></tbody>
+              </table>
+              <div id="launch-config-empty" class="empty-state hidden">
+                <span class="empty-icon">⚙</span>
+                <strong>暂无启动配置</strong>
+                <span>新增 codex 或 claude 启动配置后，角色即可绑定该配置拉起会话。</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">角色注册</p>
+              <h3>roles</h3>
+            </div>
+            <button id="new-role" class="button button-primary" type="button">＋ 注册角色</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>角色</th>
+                  <th>状态</th>
+                  <th>能力</th>
+                  <th>角色目录</th>
+                  <th>启动配置</th>
+                  <th>活跃租约</th>
+                  <th><span class="sr-only">操作</span></th>
+                </tr>
+              </thead>
+              <tbody id="role-manage-body"></tbody>
+            </table>
+            <div id="role-manage-empty" class="empty-state hidden">
+              <strong>暂无角色</strong>
+              <span>输入调度方 Token 后注册新角色或查看详情。</span>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div id="room-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="room-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div><p class="eyebrow">工作空间</p><h2 id="room-modal-title">新建会议室</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="room-modal" aria-label="关闭">×</button>
+      </div>
+      <form id="room-form">
+        <label class="form-field"><span>名称 <b>*</b></span><input id="room-name" type="text" maxlength="128" placeholder="例如：内容生产室" required></label>
+        <label class="form-field"><span>用途说明</span><textarea id="room-purpose" rows="3" maxlength="500" placeholder="描述这个会议室承载的工作…"></textarea></label>
+        <div class="form-field">
+          <span>邀请角色（可选）</span>
+          <div id="room-role-options" class="role-options"></div>
+          <p id="room-role-empty" class="form-hint">输入调度方 Token 后加载可邀请角色。</p>
+        </div>
+        <div class="modal-actions"><button class="button button-secondary" type="button" data-close-modal="room-modal">取消</button><button class="button button-primary" type="submit">创建会议室</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="task-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="task-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">任务编排</p><h2 id="task-modal-title">新建任务</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="task-modal" aria-label="关闭">×</button>
+      </div>
+      <form id="task-form">
+        <div class="form-grid">
+          <label class="form-field form-field-wide"><span>Payload（JSON 对象） <b>*</b></span><textarea id="task-payload" rows="6" spellcheck="false">{"prompt":"整理会议纪要"}</textarea></label>
+          <label class="form-field"><span>能力标签</span><input id="task-capabilities" type="text" placeholder="writer, reviewer"></label>
+          <label class="form-field"><span>最大尝试次数</span><input id="task-max-attempts" type="number" min="1" max="100" value="3"></label>
+          <label class="form-field"><span>优先级</span><input id="task-priority" type="number" min="-100" max="100" value="0"></label>
+        </div>
+        <p class="form-hint">任务创建后会进入 READY，调度线程会根据能力和并发限制自动分配。</p>
+        <div class="modal-actions"><button class="button button-secondary" type="button" data-close-modal="task-modal">取消</button><button class="button button-primary" type="submit">创建任务</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="task-detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="task-detail-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">任务详情</p><h2 id="task-detail-title">任务</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="task-detail-modal" aria-label="关闭">×</button>
+      </div>
+        <div id="task-detail-content" class="task-detail-content"></div>
+    </div>
+  </div>
+
+  <div id="launch-config-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="launch-config-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">启动配置</p><h2 id="launch-config-title">新增启动配置</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="launch-config-modal" aria-label="关闭">×</button>
+      </div>
+      <form id="launch-config-form">
+        <div class="form-grid">
+          <label class="form-field"><span>名称 <b>*</b></span><input id="lc-name" type="text" maxlength="128" placeholder="例如 claude-main" required></label>
+          <label class="form-field"><span>启动方式 <b>*</b></span><select id="lc-method"><option value="claude">claude</option><option value="codex">codex</option></select></label>
+          <label class="form-field"><span>模型</span><input id="lc-model" type="text" maxlength="256" placeholder="deepseek-v4-flash[1M]"></label>
+          <label class="form-field"><span>思考强度</span><input id="lc-effort" type="text" maxlength="64" placeholder="max"></label>
+          <label class="form-field form-field-wide"><span>Base URL</span><input id="lc-base-url" type="text" maxlength="512" placeholder="https://api.example.com"></label>
+          <label class="form-field form-field-wide"><span>API Key</span><input id="lc-api-key" type="password" maxlength="512" autocomplete="off" placeholder="留空则不修改"></label>
+          <label class="form-field form-field-wide"><span>说明</span><input id="lc-description" type="text" maxlength="512" placeholder="用途备注"></label>
+          <label class="form-field form-field-wide"><span>额外参数</span><input id="lc-extra-args" type="text" maxlength="512" placeholder="空格分隔，例如 --dangerously-skip-permissions"></label>
+        </div>
+        <div class="form-row-checkbox"><label class="checkbox-label"><input id="lc-default" type="checkbox"> 设为默认启动配置</label><label class="checkbox-label"><input id="lc-enabled" type="checkbox" checked> 启用</label></div>
+        <p id="lc-secret-hint" class="form-hint"></p>
+        <div class="modal-actions"><button class="button button-secondary" type="button" data-close-modal="launch-config-modal">取消</button><button class="button button-primary" type="submit">保存配置</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="role-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="role-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">角色注册</p><h2 id="role-modal-title">注册角色</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="role-modal" aria-label="关闭">×</button>
+      </div>
+      <form id="role-form">
+        <div class="form-grid">
+          <label class="form-field"><span>角色 ID <b>*</b></span><input id="role-reg-id" type="text" maxlength="128" placeholder="main" required></label>
+          <label class="form-field"><span>Token <b>*</b></span><input id="role-reg-token" type="password" maxlength="512" autocomplete="off" required></label>
+          <label class="form-field"><span>角色名</span><input id="role-reg-name" type="text" maxlength="128" placeholder="主调度"></label>
+          <label class="form-field"><span>并发限制</span><input id="role-reg-limit" type="number" min="1" max="1024" value="1"></label>
+          <label class="form-field form-field-wide"><span>角色目录</span><input id="role-reg-dir" type="text" maxlength="1024" placeholder="/Users/you/.role/dispatcher"></label>
+          <label class="form-field form-field-wide"><span>启动配置</span><select id="role-reg-config"><option value="">（不绑定）</option></select></label>
+          <label class="form-field form-field-wide"><span>能力标签</span><input id="role-reg-caps" type="text" placeholder="writer, reviewer"></label>
+        </div>
+        <div class="modal-actions"><button class="button button-secondary" type="button" data-close-modal="role-modal">取消</button><button class="button button-primary" type="submit">注册角色</button></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="role-detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="role-detail-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">角色详情</p><h2 id="role-detail-title">角色</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="role-detail-modal" aria-label="关闭">×</button>
+      </div>
+      <div id="role-detail-content" class="task-detail-content"></div>
+    </div>
+  </div>
+
+  <div id="session-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="session-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div><p class="eyebrow">会话记录</p><h2 id="session-modal-title">会话</h2></div>
+        <button class="icon-button modal-close" type="button" data-close-modal="session-modal" aria-label="关闭">×</button>
+      </div>
+      <div id="session-engine-tabs" class="session-tabs"></div>
+      <div id="session-content" class="session-content"></div>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

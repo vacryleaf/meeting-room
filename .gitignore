@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# 测试临时产物
+.test_tmp/
+
+# 运行时数据（含生产 sqlite 与日志）
+var/*
+!var/.gitkeep
+
+# OS
+.DS_Store

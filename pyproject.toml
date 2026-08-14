@@ -1,0 +1,9 @@
+[project]
+name = "meeting-room-service"
+version = "0.1.0"
+description = "Independent meeting room orchestration service MVP"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-directory = "tests"
