@@ -109,10 +109,10 @@
         <article class="metric-card metric-card-green">
           <div class="metric-icon">✦</div>
           <div>
-            <span class="metric-label">在线角色</span>
+            <span class="metric-label">会议角色</span>
             <strong id="metric-roles">—</strong>
           </div>
-          <span class="metric-caption">需要 Token 查看</span>
+          <span class="metric-caption">当前会议室已入会</span>
         </article>
       </section>
 
@@ -128,6 +128,7 @@
           <div class="workspace-actions">
             <button id="refresh-room" class="button button-secondary" type="button">刷新会议室</button>
             <button id="close-room" class="button button-danger" type="button">关闭会议室</button>
+            <button id="archive-room" class="button button-secondary" type="button">归档会议室</button>
           </div>
         </div>
         <div id="room-meta" class="room-meta"></div>
@@ -218,15 +219,15 @@
             <section class="panel quick-panel">
               <div class="panel-header compact">
                 <div>
-                  <p class="eyebrow">实时状态</p>
-                  <h3>角色</h3>
+                  <p class="eyebrow">会议角色</p>
+                  <h3>会议室角色</h3>
                 </div>
                 <button id="refresh-roles" class="icon-button" type="button" aria-label="刷新角色">↻</button>
               </div>
               <div id="role-list" class="role-list"></div>
               <div id="role-empty" class="empty-state hidden">
-                <strong>暂无角色数据</strong>
-                <span>输入调度方 Token 后查看角色状态。</span>
+                <strong>选择会议室查看其角色</strong>
+                <span>在左侧选择一个会议室，这里展示该会议室内已入会或受邀的角色。</span>
               </div>
             </section>
             <section class="panel room-members-panel">
@@ -381,6 +382,8 @@
       </div>
       <form id="room-form">
         <label class="form-field"><span>名称 <b>*</b></span><input id="room-name" type="text" maxlength="128" placeholder="例如：内容生产室" required></label>
+        <label class="form-field"><span>项目目录</span><input id="room-project-dir" type="text" maxlength="1024" placeholder="例如：/Users/you/workspace/fqz"></label>
+        <p class="form-hint" id="room-project-dir-hint">任务所属项目目录（项目名取目录末级）。留空则使用服务进程当前工作目录。</p>
         <label class="form-field"><span>用途说明</span><textarea id="room-purpose" rows="3" maxlength="500" placeholder="描述这个会议室承载的工作…"></textarea></label>
         <div class="form-field">
           <span>邀请角色（可选）</span>
@@ -430,7 +433,7 @@
       <form id="launch-config-form">
         <div class="form-grid">
           <label class="form-field"><span>名称 <b>*</b></span><input id="lc-name" type="text" maxlength="128" placeholder="例如 claude-main" required></label>
-          <label class="form-field"><span>启动方式 <b>*</b></span><select id="lc-method"><option value="claude">claude</option><option value="codex">codex</option></select></label>
+          <label class="form-field"><span>启动方式 <b>*</b></span><select id="lc-method"><option value="claude">claude</option><option value="codex">codex</option><option value="dsh">dsh</option></select></label>
           <label class="form-field"><span>模型</span><input id="lc-model" type="text" maxlength="256" placeholder="deepseek-v4-flash[1M]"></label>
           <label class="form-field"><span>思考强度</span><input id="lc-effort" type="text" maxlength="64" placeholder="max"></label>
           <label class="form-field form-field-wide"><span>Base URL</span><input id="lc-base-url" type="text" maxlength="512" placeholder="https://api.example.com"></label>

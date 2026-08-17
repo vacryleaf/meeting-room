@@ -117,6 +117,40 @@ class LocalRunnerTest(unittest.TestCase):
         with self.assertRaises(LaunchError):
             build_invocation(config(launch_method="unknown"), prompt="p")
 
+    def test_dsh_argv_and_env(self):
+        cfg = config(
+            launch_method="dsh",
+            model="deepseek-v4-flash",
+            base_url="https://ai.example.com",
+            api_key="sk-dsh-key",
+            extra_args=("--patch", "/tmp/overlay.yml"),
+        )
+        invocation = build_invocation(cfg, prompt="执行任务", role_dir_text="你是角色")
+        self.assertEqual(invocation.argv[:3], ["dsh", "--profile", "headless"])
+        self.assertIn("--patch", invocation.argv)
+        self.assertEqual(invocation.argv[invocation.argv.index("--patch") + 1], "/tmp/overlay.yml")
+        # prompt 是位置参数（最后一个 argv 元素），角色契约拼接在前面
+        self.assertTrue(invocation.argv[-1].startswith("你是角色"))
+        self.assertIn("执行任务", invocation.argv[-1])
+        self.assertIsNone(invocation.stdin_prompt)
+        self.assertEqual(invocation.env.get("DSH_API_KEY"), "sk-dsh-key")
+        self.assertEqual(invocation.env.get("DSH_BASE_URL"), "https://ai.example.com")
+
+    def test_dsh_without_api_key_or_base_url(self):
+        invocation = build_invocation(config(launch_method="dsh"), prompt="hello")
+        self.assertEqual(invocation.argv[:3], ["dsh", "--profile", "headless"])
+        self.assertEqual(invocation.argv[-1], "hello")
+        self.assertIsNone(invocation.stdin_prompt)
+        self.assertNotIn("DSH_API_KEY", invocation.env)
+        self.assertNotIn("DSH_BASE_URL", invocation.env)
+
+    def test_dsh_build_preview(self):
+        runner = LocalRoleRunner()
+        preview = runner.build(config(launch_method="dsh", model="deepseek-v4-flash"), chat_id=None)
+        self.assertEqual(preview["method"], "dsh")
+        self.assertTrue(preview["session_id"])
+        self.assertIn("dsh", preview["argv"])
+
 
 if __name__ == "__main__":
     unittest.main()

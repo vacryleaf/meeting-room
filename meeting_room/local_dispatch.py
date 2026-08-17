@@ -18,11 +18,7 @@ def build_local_offer_message(role_id: str, task: dict[str, Any], lease: dict[st
     task_id = task["task_id"]
     lease_id = lease.get("lease_id")
     payload = json.dumps({"task": task, "lease": lease, "context": context}, ensure_ascii=False, separators=(",", ":"))
-    auth_header = (
-        f"-H 'X-Role-ID: {role_id}'"
-        if config.role_auth_by_name
-        else "-H 'Authorization: Bearer $MEETING_ROOM_ROLE_TOKEN' " f"-H 'X-Role-ID: {role_id}'"
-    )
+    auth_header = f"-H 'X-Role-ID: {role_id}'"
     return (
         "你是被会议室服务以一次性执行会话拉起的角色会话，接下来是一条必须执行的任务指令。"
         "你必须用 Bash 里的 curl 命令与会议室服务 API 交互来完成任务，不要把下面的接口说明当作普通文档。\n"
@@ -46,59 +42,39 @@ def build_local_offer_message(role_id: str, task: dict[str, Any], lease: dict[st
     )
 
 
-def build_role_provision_message(
-    *,
-    adapter_base: str,
-    dispatcher_role_id: str,
-    target_role_id: str,
-    role_name: str,
-    capabilities: list[str],
-    role_dir: str,
-    launch_config_id: str,
-    project: str,
-    sub: str,
-) -> str:
-    """为被拉起的项目话事人（dispatcher）会话组装「创建项目角色」指令。
-
-    话事人在真实项目工作区创建 `.role/<sub>/` 契约，再用会议室注册 API（dispatcher
-    Bearer 鉴权，token 经 MEETING_ROOM_DISPATCHER_TOKEN 环境变量提供）注册目标角色。
-    """
-    cap_json = json.dumps(capabilities, ensure_ascii=False)
-    register_body = json.dumps(
-        {
-            "role_id": target_role_id,
-            "role_name": role_name,
-            "capabilities": capabilities,
-            "concurrency_limit": 1,
-            "role_dir": role_dir,
-            "launch_config_id": launch_config_id,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return (
-        f"你是 {project} 项目的话事人（dispatcher 角色 {dispatcher_role_id}），被会议室服务以一次性执行会话拉起。"
-        "你的任务是**为项目创建业界标准的项目角色契约并注册到会议室服务**。不要把这套说明当普通文档，直接执行。\n"
-        f"- 会议室服务 API 地址：{adapter_base}\n"
-        f"- 当前工作区（cwd）已是 {project} 项目根目录，后续创建工作区路径基于它，不要绕到别处。\n\n"
-        f"【目标角色】{target_role_id}（capability `{cap_json}`）：项目需要一名 {sub} 角色完成对应职责。\n"
-        "【第一步：创建角色契约】在项目根目录下创建角色目录 `.role/{sub}/`，至少写入 `SKILL.md`"
-        f"（编写职责契约：适用场景、工作流、输入输出、边界；参考同项目下 `.role/architect/SKILL.md`、`.role/researcher/SKILL.md` 的结构与文风，"
-        f"紧跟项目契约规范为 {sub} 职责定制）。如需 SOUL.md 等可一并创建。角色契约目录必须是：{role_dir}\n"
-        "【第二步：注册角色】创建完成后，用下面的 curl 把角色注册到会议室服务（Bearer 令牌就是环境变量 "
-        "`MEETING_ROOM_DISPATCHER_TOKEN`，直接引用即可）：\n"
-        f"curl -s -X POST {adapter_base}/v1/roles -H 'Content-Type: application/json' "
-        "-H \"Authorization: Bearer $MEETING_ROOM_DISPATCHER_TOKEN\" "
-        f"-H 'Idempotency-Key: register-{project}-{sub}' "
-        f"-d '{register_body}'\n"
-        "响应中应包含 role_id 与 role.role_id 匹配。若注册被拒，先读错误信息修正后重试。\n\n"
-        "【输出要求】第一行必须写 `STATUS: SUCCEEDED`（契约与注册都成功）或 `STATUS: FAILED`，第二行起写一句执行经过"
-        "（如创建了哪些 .role 文件、注册响应状态）。不要输出 JSON 外壳，不要用代码块包裹。\n"
-    )
-
-
 def read_role_dir_text(role_dir: str) -> str | None:
     path = Path(role_dir) / "SKILL.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return text[:20000]
+
+
+def build_join_message(role_id: str, room: dict[str, Any], member: dict[str, Any], config: Config) -> str:
+    """为被本地 CLI 拉起的角色会话组装「加入会议室」指令（一次性执行会话完成 join）。"""
+    adapter_base = config.adapter_base_url or f"http://{config.host}:{config.port}"
+    room_id = room["room_id"]
+    invitation_id = member.get("invitation_id")
+    return (
+        "你是被会议室服务以一次性执行会话拉起的角色会话，任务是加入指定的会议室。不要把它当普通文档，直接执行。\n"
+        f"- 会议室服务 API 地址：{adapter_base}\n"
+        f"- 你的角色：{role_id}（请求头携带 `-H 'X-Role-ID: {role_id}'`）\n"
+        f"- 会议室 ID：{room_id}；邀请 ID：{invitation_id}\n\n"
+        "【执行】立即执行下面的 curl 加入会议室并结束（不是提问，直接执行）：\n"
+        f"curl -s -X POST {adapter_base}/v1/adapter/rooms/{room_id}/join -H 'Content-Type: application/json' "
+        f"-H 'X-Role-ID: {role_id}' -H 'Idempotency-Key: join-{str(invitation_id)[:12]}' "
+        f"-d '{{\"invitation_id\":\"{invitation_id}\"}}'\n"
+        "响应中 member.status 应变为 JOINED。\n\n"
+        "【输出要求】第一行写 `STATUS: SUCCEEDED` 或 `STATUS: FAILED`，第二行起写一句执行结果。\n"
+    )
+
+
+def read_project_role_overlay(project_dir: str | None, sub: str) -> str | None:
+    """读取项目契约单文件 <project_dir>/.role/<sub>.md（只含项目特有信息），缺失返回 None。"""
+    if not project_dir:
+        return None
+    path = Path(project_dir) / ".role" / f"{sub}.md"
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -134,10 +110,10 @@ class LocalRoleDispatcher:
         self.runner = runner or LocalRoleRunner()
 
     def is_configured(self) -> bool:
-        return self.config.local_launch_enabled and (self.config.role_auth_by_name or bool(self.config.role_tokens))
+        return self.config.local_launch_enabled
 
     def can_dispatch(self, role_id: str) -> bool:
-        return self.config.local_launch_enabled and (self.config.role_auth_by_name or role_id in self.config.role_tokens)
+        return self.config.local_launch_enabled
 
     def launch_offer(
         self,
@@ -149,25 +125,25 @@ class LocalRoleDispatcher:
         context: dict[str, Any],
         prompt: str = "",
     ) -> dict[str, Any]:
-        token = self.config.role_tokens.get(role.role_id)
-        if not token and not self.config.role_auth_by_name:
-            raise LocalDispatchError(f"no plaintext role token available for role: {role.role_id}")
         offer = build_local_offer_message(role.role_id, task, lease, context, self.config)
         combined = offer if not prompt else f"{offer}\n\n【任务内容】\n{prompt}"
         role_dir_text = read_role_dir_text(role.role_dir) if role.role_dir else None
-        project_root = project_root_for_role(role.role_dir)
-        chat_id = task.get("conversation_id") or None
+        project_dir = context.get("project_dir") if isinstance(context, dict) else None
+        overlay = read_project_role_overlay(project_dir, role.role_id) if project_dir else None
+        if overlay:
+            project_name = Path(project_dir).name
+            overlay_block = f"\n\n【{project_name} 项目对 {role.role_id} 角色的项目特定契约】\n{overlay}"
+            role_dir_text = f"{role_dir_text}{overlay_block}" if role_dir_text else overlay_block.lstrip("\n")
+        chat_id = None  # 每任务一个新会话，不延续上下文
         executable_env = {"MEETING_ROOM_ROLE_ID": role.role_id}
-        if token:
-            executable_env["MEETING_ROOM_ROLE_TOKEN"] = token
         launched = self.runner.run_issued(
             launch_config,
             prompt=combined,
             chat_id=chat_id,
             role_dir_text=role_dir_text,
             executable_env=executable_env,
-            cwd=project_root,
-            add_dirs=[project_root] if project_root else None,
+            cwd=project_dir,
+            add_dirs=[project_dir] if project_dir else None,
         )
         return {
             "session_id": launched["session_id"],
@@ -175,4 +151,5 @@ class LocalRoleDispatcher:
             "argv": list(launched["invocation"].argv),
             "conversation_id": chat_id,
             "process": launched.get("process"),
+            "final_prompt": launched.get("stdin_prompt"),
         }

@@ -5,6 +5,7 @@ from typing import Final
 ROOM_OPEN: Final = "OPEN"
 ROOM_DRAINING: Final = "DRAINING"
 ROOM_CLOSED: Final = "CLOSED"
+ROOM_ARCHIVED: Final = "ARCHIVED"
 
 TASK_NEW: Final = "NEW"
 TASK_READY: Final = "READY"
@@ -33,7 +34,8 @@ ACTIVE_ROLE_STATES = frozenset({ROLE_IDLE, ROLE_BUSY})
 ROOM_TRANSITIONS = {
     ROOM_OPEN: frozenset({ROOM_DRAINING}),
     ROOM_DRAINING: frozenset({ROOM_CLOSED}),
-    ROOM_CLOSED: frozenset(),
+    ROOM_CLOSED: frozenset({ROOM_ARCHIVED}),
+    ROOM_ARCHIVED: frozenset(),
 }
 
 TASK_TRANSITIONS = {

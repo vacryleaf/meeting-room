@@ -4,10 +4,12 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from pathlib import Path
 from typing import Any, Iterable
 
 from .db import Database
-from .models import Event, LaunchConfig, Lease, Role, Room, RoomMember, Task, extract_conversation_id, extract_task_name
+from .models import Event, LaunchConfig, Lease, Project, Role, Room, RoomMember, Task, extract_conversation_id, extract_task_name
+from .state_machine import ROOM_ARCHIVED, assert_room_transition
 
 
 def now() -> float:
@@ -35,15 +37,60 @@ class Repository:
     def __init__(self, database: Database) -> None:
         self.db = database
 
-    def create_room(self, metadata: dict[str, Any], request_id: str, timestamp: float | None = None, room_id: str | None = None, initiated_chat_id: str | None = None) -> Room:
+    def upsert_project(self, project_dir: str, timestamp: float) -> Project:
+        """按绝对目录 upsert 项目记录：无则自动创建（project_id=目录 basename），有则复用。"""
+        path = str(project_dir)
+        with self.db.transaction() as conn:
+            existing = conn.execute("SELECT * FROM projects WHERE project_dir=?", (path,)).fetchone()
+            if existing is None:
+                name = Path(path).name or "unknown"
+                conn.execute(
+                    "INSERT INTO projects(project_id,project_dir,name,created_at,updated_at) VALUES(?,?,?,?,?)",
+                    (name, path, name, timestamp, timestamp),
+                )
+                return Project(name, path, name, timestamp, timestamp)
+            conn.execute("UPDATE projects SET updated_at=? WHERE project_dir=?", (timestamp, path))
+            return Project.from_row(existing)
+
+    def get_project(self, project_id: str, conn: sqlite3.Connection | None = None) -> Project:
+        own = conn is None
+        context = None
+        if own:
+            context = self.db.read()
+            conn = context.__enter__()
+        try:
+            row = conn.execute("SELECT * FROM projects WHERE project_id=?", (project_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"project not found: {project_id}")
+            return Project.from_row(row)
+        finally:
+            if own:
+                context.__exit__(None, None, None)
+
+    def list_projects(self, conn: sqlite3.Connection | None = None) -> list[Project]:
+        own = conn is None
+        context = None
+        if own:
+            context = self.db.read()
+            conn = context.__enter__()
+        try:
+            rows = conn.execute("SELECT * FROM projects ORDER BY created_at, project_id").fetchall()
+            return [Project.from_row(row) for row in rows]
+        finally:
+            if own:
+                context.__exit__(None, None, None)
+
+    def create_room(self, metadata: dict[str, Any], request_id: str, timestamp: float | None = None, room_id: str | None = None, initiated_chat_id: str | None = None, project_id: str | None = None) -> Room:
         timestamp = now() if timestamp is None else timestamp
         room_id = room_id or f"room_{uuid.uuid4().hex}"
         with self.db.transaction() as conn:
+            if project_id is not None:
+                self.get_project(project_id, conn)
             conn.execute(
-                "INSERT INTO rooms(room_id,status,metadata_json,initiated_chat_id,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                (room_id, "OPEN", dumps(metadata), initiated_chat_id, timestamp, timestamp),
+                "INSERT INTO rooms(room_id,status,project_id,metadata_json,initiated_chat_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (room_id, "OPEN", project_id, dumps(metadata), initiated_chat_id, timestamp, timestamp),
             )
-            self._event(conn, room_id, None, "ROOM_CREATED", {"room": room_id}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, None, "ROOM_CREATED", {"room": room_id}, request_id, timestamp)
         return self.get_room(room_id)
 
     def get_room(self, room_id: str, conn: sqlite3.Connection | None = None) -> Room:
@@ -62,7 +109,9 @@ class Repository:
             context = self.db.read()
             conn = context.__enter__()
         try:
-            rows = conn.execute("SELECT * FROM rooms ORDER BY created_at DESC, room_id DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM rooms WHERE status!='ARCHIVED' ORDER BY created_at DESC, room_id DESC"
+            ).fetchall()
             return [Room.from_row(row) for row in rows]
         finally:
             if own:
@@ -87,7 +136,7 @@ class Repository:
                     "UPDATE rooms SET status='DRAINING', close_requested_at=?, close_deadline=?, updated_at=? WHERE room_id=?",
                     (timestamp, deadline, timestamp, room_id),
                 )
-                self._event(conn, room_id, None, "ROOM_DRAINING", {"deadline": deadline}, request_id, timestamp)
+                self.record_event_tx(conn, room_id, None, "ROOM_DRAINING", {"deadline": deadline}, request_id, timestamp)
             elif room.status != "DRAINING":
                 raise ConflictError(f"room cannot close from {room.status}")
         return self.get_room(room_id)
@@ -101,7 +150,19 @@ class Repository:
             if room.status != "DRAINING":
                 raise ConflictError(f"room cannot become closed from {room.status}")
             conn.execute("UPDATE rooms SET status='CLOSED', updated_at=? WHERE room_id=?", (timestamp, room_id))
-            self._event(conn, room_id, None, "ROOM_CLOSED", {"reason": reason}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, None, "ROOM_CLOSED", {"reason": reason}, request_id, timestamp)
+        return self.get_room(room_id)
+
+    def archive_room(self, room_id: str, request_id: str, timestamp: float | None = None) -> Room:
+        """归档已关闭会议室：状态置 ARCHIVED，默认列表不再展示，数据保留。"""
+        timestamp = now() if timestamp is None else timestamp
+        with self.db.transaction() as conn:
+            room = self.get_room(room_id, conn)
+            if room.status == ROOM_ARCHIVED:
+                return room
+            assert_room_transition(room.status, ROOM_ARCHIVED)
+            conn.execute("UPDATE rooms SET status='ARCHIVED', updated_at=? WHERE room_id=?", (timestamp, room_id))
+            self.record_event_tx(conn, room_id, None, "ROOM_ARCHIVED", {"room": room_id}, request_id, timestamp)
         return self.get_room(room_id)
 
     def drain_open_rooms(self, request_id: str, deadline: float, timestamp: float | None = None) -> list[Room]:
@@ -114,7 +175,7 @@ class Repository:
                     "UPDATE rooms SET status='DRAINING', close_requested_at=?, close_deadline=?, updated_at=? WHERE room_id=?",
                     (timestamp, deadline, timestamp, room_id),
                 )
-                self._event(conn, room_id, None, "ROOM_DRAINING", {"deadline": deadline, "reason": "service_drain"}, request_id, timestamp)
+                self.record_event_tx(conn, room_id, None, "ROOM_DRAINING", {"deadline": deadline, "reason": "service_drain"}, request_id, timestamp)
         with self.db.read() as conn:
             rows = conn.execute("SELECT * FROM rooms WHERE status='DRAINING' ORDER BY room_id").fetchall()
         return [Room.from_row(row) for row in rows]
@@ -153,9 +214,9 @@ class Repository:
                 """,
                 (task_id, room_id, parent_id, "NEW", dumps(payload), dumps(capability_list), priority, 0, max_attempts, depth, extract_conversation_id(payload), task_name, initiated_role_id, initiated_chat_id, timestamp, timestamp),
             )
-            self._event(conn, room_id, task_id, "TASK_CREATED", {"parent_id": parent_id, "depth": depth}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, task_id, "TASK_CREATED", {"parent_id": parent_id, "depth": depth}, request_id, timestamp)
             conn.execute("UPDATE tasks SET state='READY', updated_at=? WHERE task_id=?", (timestamp, task_id))
-            self._event(conn, room_id, task_id, "TASK_READY", {}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, task_id, "TASK_READY", {}, request_id, timestamp)
         return self.get_task(task_id)
 
     def get_task(self, task_id: str, conn: sqlite3.Connection | None = None) -> Task:
@@ -200,7 +261,7 @@ class Repository:
                 """UPDATE tasks SET session_key=COALESCE(?,session_key), session_id=COALESCE(?,session_id), conversation_id=COALESCE(?,conversation_id), session_context_json=COALESCE(?,session_context_json), updated_at=? WHERE task_id=?""",
                 (session_key, session_id, conversation_id, dumps(session_context) if session_context is not None else None, timestamp, task_id),
             )
-            self._event(conn, task.room_id, task_id, "TASK_SESSION_UPDATED", {"session_key": session_key, "session_id": session_id, "conversation_id": conversation_id}, request_id, timestamp)
+            self.record_event_tx(conn, task.room_id, task_id, "TASK_SESSION_UPDATED", {"session_key": session_key, "session_id": session_id, "conversation_id": conversation_id}, request_id, timestamp)
         return self.get_task(task_id)
 
     def transition_task(
@@ -245,7 +306,7 @@ class Repository:
                     new_assigned, waiting_since, new_terminal_at, task_id,
                 ),
             )
-            self._event(conn, task.room_id, task_id, event_type or f"TASK_{state}", event_payload or {}, request_id, timestamp)
+            self.record_event_tx(conn, task.room_id, task_id, event_type or f"TASK_{state}", event_payload or {}, request_id, timestamp)
             updated = self.get_task(task_id, conn)
             if own:
                 context.__exit__(None, None, None)
@@ -262,7 +323,7 @@ class Repository:
         with self.db.transaction() as conn:
             task = self.get_task(task_id, conn)
             conn.execute("UPDATE tasks SET payload_json=?, updated_at=? WHERE task_id=?", (dumps(payload), timestamp, task_id))
-            self._event(conn, task.room_id, task_id, "TASK_UPDATED", {}, request_id, timestamp)
+            self.record_event_tx(conn, task.room_id, task_id, "TASK_UPDATED", {}, request_id, timestamp)
         return self.get_task(task_id)
 
     def create_room_invitations(
@@ -301,7 +362,7 @@ class Repository:
                         (invitation_id, dumps(payload), timestamp, session_key, timestamp, room_id, role_id),
                     )
                 member = self.get_room_member(room_id, role_id, conn)
-                self._event(conn, room_id, None, "ROLE_INVITED", {"role_id": role_id, "invitation_id": invitation_id, "session_key": session_key}, request_id, timestamp)
+                self.record_event_tx(conn, room_id, None, "ROLE_INVITED", {"role_id": role_id, "invitation_id": invitation_id, "session_key": session_key}, request_id, timestamp)
                 if dispatch_to_role_ids is None or role_id in dispatch_to_role_ids:
                     self.insert_outbox_tx(
                         conn,
@@ -420,7 +481,7 @@ class Repository:
                 WHERE dedupe_key=? AND target_role_id=? AND status IN ('PENDING','PROCESSING')""",
                 (timestamp, timestamp, f"invitation:{invitation_id}", role_id),
             )
-            self._event(conn, room_id, None, "ROLE_JOINED_ROOM", {"role_id": role_id, "invitation_id": invitation_id, "session_key": session_key, "session_id": session_id, "conversation_id": conversation_id}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, None, "ROLE_JOINED_ROOM", {"role_id": role_id, "invitation_id": invitation_id, "session_key": session_key, "session_id": session_id, "conversation_id": conversation_id}, request_id, timestamp)
         return self.get_room_member(room_id, role_id)
 
     def ensure_joined_member(
@@ -715,11 +776,18 @@ class Repository:
     def _clear_default_launch_config_tx(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE launch_configs SET is_default=0 WHERE is_default=1")
 
-    def active_lease_count(self, role_id: str, conn: sqlite3.Connection | None = None) -> int:
+    def active_lease_count(self, role_id: str, conn: sqlite3.Connection | None = None, *, project_id: str | None = None) -> int:
         if conn is None:
             with self.db.read() as read_conn:
-                return self.active_lease_count(role_id, read_conn)
-        row = conn.execute("SELECT COUNT(*) AS count FROM leases WHERE role_id=? AND state IN ('OFFERED','ACCEPTED')", (role_id,)).fetchone()
+                return self.active_lease_count(role_id, read_conn, project_id=project_id)
+        if project_id is not None:
+            row = conn.execute(
+                """SELECT COUNT(*) AS count FROM leases l JOIN rooms r ON r.room_id=l.room_id
+                WHERE l.role_id=? AND l.state IN ('OFFERED','ACCEPTED') AND r.project_id=?""",
+                (role_id, project_id),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) AS count FROM leases WHERE role_id=? AND state IN ('OFFERED','ACCEPTED')", (role_id,)).fetchone()
         return int(row["count"])
 
     def active_leases_for_task(self, task_id: str, conn: sqlite3.Connection | None = None) -> list[Lease]:
@@ -760,7 +828,7 @@ class Repository:
                 VALUES(?,?,?,?,?,?,?,?)""",
                 (lease_id, task_id, room_id, role_id, "OFFERED", attempt, timestamp, expires_at),
             )
-            self._event(conn, room_id, task_id, "LEASE_OFFERED", {"lease_id": lease_id, "role_id": role_id, "expires_at": expires_at}, request_id, timestamp)
+            self.record_event_tx(conn, room_id, task_id, "LEASE_OFFERED", {"lease_id": lease_id, "role_id": role_id, "expires_at": expires_at}, request_id, timestamp)
         return self.get_lease(lease_id)
 
     def create_lease_tx(self, conn: sqlite3.Connection, task_id: str, room_id: str, role_id: str, attempt: int, expires_at: float, request_id: str, timestamp: float) -> Lease:
@@ -770,7 +838,7 @@ class Repository:
             VALUES(?,?,?,?,?,?,?,?)""",
             (lease_id, task_id, room_id, role_id, "OFFERED", attempt, timestamp, expires_at),
         )
-        self._event(conn, room_id, task_id, "LEASE_OFFERED", {"lease_id": lease_id, "role_id": role_id, "expires_at": expires_at}, request_id, timestamp)
+        self.record_event_tx(conn, room_id, task_id, "LEASE_OFFERED", {"lease_id": lease_id, "role_id": role_id, "expires_at": expires_at}, request_id, timestamp)
         return self.get_lease(lease_id, conn)
 
     def accept_lease(self, task_id: str, role_id: str, request_id: str, timestamp: float | None = None) -> Lease:
@@ -782,7 +850,7 @@ class Repository:
             if lease.state == "ACCEPTED":
                 return lease
             conn.execute("UPDATE leases SET state='ACCEPTED', accepted_at=?, last_heartbeat=? WHERE lease_id=?", (timestamp, timestamp, lease.lease_id))
-            self._event(conn, lease.room_id, task_id, "LEASE_ACCEPTED", {"lease_id": lease.lease_id}, request_id, timestamp)
+            self.record_event_tx(conn, lease.room_id, task_id, "LEASE_ACCEPTED", {"lease_id": lease.lease_id}, request_id, timestamp)
         return self.get_lease(lease.lease_id)
 
     def _active_lease_for_task_role(self, task_id: str, role_id: str, conn: sqlite3.Connection) -> Lease | None:
@@ -796,7 +864,7 @@ class Repository:
             if lease is None:
                 raise NotFoundError("active lease not found")
             conn.execute("UPDATE leases SET last_heartbeat=?, expires_at=? WHERE lease_id=?", (timestamp, expires_at, lease.lease_id))
-            self._event(conn, lease.room_id, task_id, "LEASE_HEARTBEAT", {"lease_id": lease.lease_id, "expires_at": expires_at}, request_id, timestamp)
+            self.record_event_tx(conn, lease.room_id, task_id, "LEASE_HEARTBEAT", {"lease_id": lease.lease_id, "expires_at": expires_at}, request_id, timestamp)
         return self.get_lease(lease.lease_id)
 
     def release_lease(self, lease_id: str, request_id: str, reason: str, timestamp: float | None = None, terminal_state: str | None = None) -> Lease:
@@ -806,7 +874,7 @@ class Repository:
             if lease.state in {"RELEASED", "EXPIRED"}:
                 return lease
             conn.execute("UPDATE leases SET state='RELEASED', released_at=?, reason=? WHERE lease_id=?", (timestamp, reason, lease_id))
-            self._event(conn, lease.room_id, lease.task_id, "LEASE_RELEASED", {"lease_id": lease_id, "reason": reason}, request_id, timestamp)
+            self.record_event_tx(conn, lease.room_id, lease.task_id, "LEASE_RELEASED", {"lease_id": lease_id, "reason": reason}, request_id, timestamp)
         return self.get_lease(lease_id)
 
     def expire_lease(self, lease_id: str, request_id: str, reason: str, timestamp: float | None = None) -> Lease:
@@ -816,7 +884,7 @@ class Repository:
             if lease.state not in {"OFFERED", "ACCEPTED"}:
                 return lease
             conn.execute("UPDATE leases SET state='EXPIRED', released_at=?, reason=? WHERE lease_id=?", (timestamp, reason, lease_id))
-            self._event(conn, lease.room_id, lease.task_id, "LEASE_EXPIRED", {"lease_id": lease_id, "reason": reason}, request_id, timestamp)
+            self.record_event_tx(conn, lease.room_id, lease.task_id, "LEASE_EXPIRED", {"lease_id": lease_id, "reason": reason}, request_id, timestamp)
         return self.get_lease(lease_id)
 
     def insert_outbox_tx(
@@ -841,9 +909,8 @@ class Repository:
     def claim_outbox_for_role(self, role_id: str, limit: int, timestamp: float, claim_timeout: float) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:
             conn.execute(
-                # ROLE_PROVISION 由服务内 finalizer 线程收尾，不应被角色 inbox 认领机制回收（避免重复拉起委托会话）
                 "UPDATE outbox SET status='PENDING', claimed_at=NULL, updated_at=? "
-                "WHERE target_role_id=? AND status='PROCESSING' AND claimed_at<? AND kind!='ROLE_PROVISION'",
+                "WHERE target_role_id=? AND status='PROCESSING' AND claimed_at<?",
                 (timestamp, role_id, timestamp - claim_timeout),
             )
             rows = conn.execute(
@@ -886,14 +953,13 @@ class Repository:
     ) -> int:
         timestamp = now() if timestamp is None else timestamp
         with self.db.transaction() as conn:
-            return self._event(conn, room_id, task_id, event_type, payload, request_id, timestamp)
+            return self.record_event_tx(conn, room_id, task_id, event_type, payload, request_id, timestamp)
 
     def recover_outbox(self, timestamp: float, claim_timeout: float) -> int:
         with self.db.transaction() as conn:
             cursor = conn.execute(
-                # ROLE_PROVISION 由 finalizer + _recover_stale_provisions 处理，不按 claim 超时回收
                 "UPDATE outbox SET status='PENDING', claimed_at=NULL, updated_at=? "
-                "WHERE status='PROCESSING' AND claimed_at<? AND kind!='ROLE_PROVISION'",
+                "WHERE status='PROCESSING' AND claimed_at<?",
                 (timestamp, timestamp - claim_timeout),
             )
             return cursor.rowcount
@@ -939,7 +1005,7 @@ class Repository:
             (route, key, body_hash, status, dumps(response), request_id, timestamp),
         )
 
-    def _event(self, conn: sqlite3.Connection, room_id: str, task_id: str | None, event_type: str, payload: dict[str, Any], request_id: str, timestamp: float) -> int:
+    def record_event_tx(self, conn: sqlite3.Connection, room_id: str, task_id: str | None, event_type: str, payload: dict[str, Any], request_id: str, timestamp: float) -> int:
         cursor = conn.execute(
             "INSERT INTO events(room_id,task_id,event_type,payload_json,request_id,created_at) VALUES(?,?,?,?,?,?)",
             (room_id, task_id, event_type, dumps(payload), request_id, timestamp),

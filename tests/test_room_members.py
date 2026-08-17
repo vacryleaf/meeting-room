@@ -1,71 +1,57 @@
-import json
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from meeting_room.config import Config
 from meeting_room.db import Database
 from meeting_room.service import ConflictServiceError, MeetingRoomService
 
 
-class GatewayState:
+class FakeStartup:
+    def __init__(self, argv, env=None):
+        self.argv = argv
+        self.env = env or {}
+
+
+class FakeRunner:
     def __init__(self):
-        self.requests = []
-        self.lock = threading.Lock()
+        self.launched = []
 
-
-class GatewayHandler(BaseHTTPRequestHandler):
-    state: GatewayState
-
-    def log_message(self, format, *args):
-        return
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(length).decode("utf-8"))
-        with self.state.lock:
-            self.state.requests.append(body)
-        encoded = json.dumps({"ok": True, "queued": True}).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
+    def run_issued(
+        self, launch_config, *, prompt, chat_id, role_dir_text=None, executable_env=None, cwd=None, add_dirs=None
+    ):
+        self.launched.append(
+            {"launch_config": launch_config, "prompt": prompt, "chat_id": chat_id, "env": dict(executable_env or {})}
+        )
+        invocation = FakeStartup(["claude", "-p"], executable_env or {})
+        return {"session_id": chat_id or "fake-session-0001", "pid": 4242, "invocation": invocation}
 
 
 class RoomMembersTest(unittest.TestCase):
     def setUp(self):
-        self.gateway_state = GatewayState()
-        handler = type("BoundGatewayHandler", (GatewayHandler,), {"state": self.gateway_state})
-        self.gateway = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.gateway_thread = threading.Thread(target=self.gateway.serve_forever, daemon=True)
-        self.gateway_thread.start()
         self.role_token = "knowledge-admin-role-token"
+        self.runner = FakeRunner()
         self.service = MeetingRoomService(
             Config(
                 db_path=":memory:",
                 dispatcher_token="dispatch",
-                role_session_adapter_url=f"http://127.0.0.1:{self.gateway.server_address[1]}",
-                role_session_adapter_token="adapter-token",
-                session_source_key="agent:main:main",
-                role_session_keys={"knowledge_admin": "agent:knowledge_admin:main"},
-                role_definitions={
-                    "knowledge_admin": {
-                        "token": self.role_token,
-                        "capabilities": ["knowledge_admin"],
-                        "concurrency_limit": 1,
-                    }
-                },
+                local_launch_enabled=True,
                 session_dispatch_required=True,
             ),
             database=Database(":memory:"),
         )
+        self.service.local_dispatcher.runner = self.runner
+        launch = self.service.create_launch_config(
+            {"name": "claude-main", "launch_method": "claude", "model": "deepseek-v4-flash[1M]"}, "cfg-init"
+        ).body["launch_config"]
+        self.service.register_role(
+            "knowledge_admin",
+            self.role_token,
+            ["knowledge_admin"],
+            1,
+            launch_config_id=launch["launch_config_id"],
+        )
 
     def tearDown(self):
         self.service.close()
-        self.gateway.shutdown()
-        self.gateway.server_close()
-        self.gateway_thread.join(2)
 
     def test_invitation_is_dispatched_and_only_joined_member_can_receive_task(self):
         room_id = self.service.create_room({"name": "member-test"}, "room").body["room"]["room_id"]
@@ -88,16 +74,10 @@ class RoomMembersTest(unittest.TestCase):
         self.assertEqual(outbox["status"], "PENDING")
         self.assertEqual(outbox["target_role_id"], "knowledge_admin")
 
+        # 本地可派发角色：邀请进入 outbox，由本地 CLI 一次性会话执行 join
         self.assertEqual(self.service.dispatch_session_once(), 1)
-        with self.gateway_state.lock:
-            self.assertEqual(len(self.gateway_state.requests), 1)
-            invitation_request = self.gateway_state.requests[0]
-        self.assertEqual(invitation_request["type"], "meeting_room.room_invitation")
-        self.assertEqual(invitation_request["target_role_id"], "knowledge_admin")
-        self.assertEqual(invitation_request["room"]["room_id"], room_id)
-        self.assertEqual(invitation_request["member"]["invitation_id"], member["invitation_id"])
-        self.assertIn(f"POST http://127.0.0.1:8080/v1/adapter/rooms/{room_id}/join", invitation_request["message"])
-        self.assertEqual(invitation_request["invitation"]["invitation_id"], member["invitation_id"])
+        self.assertEqual(len(self.runner.launched), 1)
+        self.assertIn(f"/v1/adapter/rooms/{room_id}/join", self.runner.launched[0]["prompt"])
 
         task = self.service.create_task(
             room_id,
@@ -107,8 +87,6 @@ class RoomMembersTest(unittest.TestCase):
         ).body["task"]
         self.assertEqual(self.service.dispatch_once(), 0)
         self.assertEqual(self.service.repo.get_task(task["task_id"]).state, "READY")
-        with self.gateway_state.lock:
-            self.assertEqual(len(self.gateway_state.requests), 1)
 
         with self.assertRaises(ConflictServiceError):
             self.service.join_room(
@@ -122,29 +100,17 @@ class RoomMembersTest(unittest.TestCase):
 
         joined = self.service.join_room(
             room_id,
-            {
-                "invitation_id": member["invitation_id"],
-                "session_key": "agent:knowledge_admin:main",
-                "session_id": "session-knowledge-admin",
-                "conversation_id": "conversation-knowledge-admin",
-            },
+            {"invitation_id": member["invitation_id"]},
             "join-request",
             role_id="knowledge_admin",
             role_token=self.role_token,
             idempotency_key="join-key",
         )
         self.assertEqual(joined.body["member"]["status"], "JOINED")
+        # 角色 JOINED 后任务才被选中派发；此时 runner 增加一条 TASK_OFFER 拉起
         self.assertEqual(self.service.dispatch_once(), 1)
         self.assertEqual(self.service.repo.get_task(task["task_id"]).state, "ASSIGNED")
-        with self.gateway_state.lock:
-            self.assertEqual(len(self.gateway_state.requests), 2)
-            task_request = self.gateway_state.requests[1]
-        self.assertEqual(task_request["type"], "meeting_room.task_offer")
-        self.assertEqual(task_request["task"]["task_id"], task["task_id"])
-        self.assertEqual(task_request["context"]["room_id"], room_id)
-        self.assertEqual(task_request["context"]["task_id"], task["task_id"])
-        self.assertEqual(task_request["context"]["role_id"], "knowledge_admin")
-        self.assertEqual(task_request["context"]["conversation_id"], "conversation-knowledge-admin")
+        self.assertEqual(len(self.runner.launched), 2)
 
 
 if __name__ == "__main__":

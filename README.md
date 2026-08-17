@@ -21,7 +21,7 @@ http://127.0.0.1:8080/
 
 会议室服务唤起角色有两种主链路，按角色绑定的 `launch_configs.launch_method` 选择：
 
-1. **本地 CLI 直接拉起**（recommended）：角色注册时绑定一个 `launch_configs`。任务派发后，服务按启动配置直接以本地子进程拉起角色会话（claude：`claude -p --session-id <uuid> ...`；codex：`codex exec resume <session_id> ...`），用 `role_dir`/`launch_configs` 组装系统提示词与环境变量。成功后回写 `conversation_id`，管理页面可读取本地 JSONL 查看会话记录。`LocalRoleRunner` 不执行，只负责组装命令并 `Popen`。
+1. **本地 CLI 直接拉起**（recommended）：角色注册时绑定一个 `launch_configs`。任务派发后，服务按启动配置直接以本地子进程拉起角色会话（claude：`claude -p --session-id <uuid> ...`；codex：`codex exec resume <session_id> ...`；dsh：`dsh --profile headless "<prompt>"`），用 `role_dir`/`launch_configs` 组装系统提示词与环境变量。成功后回写 `conversation_id`，管理页面可读取本地 JSONL 查看会话记录。`LocalRoleRunner` 不执行，只负责组装命令并 `Popen`。DSH 模式通过环境变量传入 API Key（`DSH_API_KEY`/`DSH_BASE_URL`），模型与 Provider 由 `~/.dsh/settings.yaml` 配置；会话记录为 zstd 压缩 JSONL，需安装 `zstd` CLI 或 `zstandard` 库才能在管理页面查看。
 2. **外部角色会话适配器**：服务调度任务并创建租约 → 通过适配器唤起目标角色固定会话 → 角色会话调用会议室适配 API 接受租约并提交结果。Inbox 保留用于兼容和恢复，不作为主动唤起主链路。
 
 配置可通过环境变量覆盖：

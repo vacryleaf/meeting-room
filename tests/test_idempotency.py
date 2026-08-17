@@ -8,7 +8,15 @@ from tests.helpers import invite_and_join
 
 class IdempotencyTest(unittest.TestCase):
     def setUp(self):
-        self.service = MeetingRoomService(Config(db_path=":memory:", dispatcher_token="dispatch", session_dispatch_required=False), database=Database(":memory:"))
+        self.service = MeetingRoomService(
+            Config(
+                db_path=":memory:",
+                dispatcher_token="dispatch",
+                session_dispatch_required=False,
+                local_launch_enabled=False,
+            ),
+            database=Database(":memory:"),
+        )
         self.service.register_role("writer", "role-secret", ["write"], 1)
 
     def tearDown(self):

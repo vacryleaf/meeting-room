@@ -17,6 +17,7 @@ class LaunchError(RuntimeError):
 
 CLAUDE_BIN = "claude"
 CODEX_BIN = "codex"
+DSH_BIN = os.environ.get("DSH_BIN", "dsh")
 
 
 @dataclass
@@ -35,7 +36,7 @@ def build_invocation(
     role_dir_text: str | None = None,
     add_dirs: Iterable[str] | None = None,
 ) -> LaunchInvocation:
-    """根据启动配置组装 claude / codex 的命令行与环境变量，不执行。"""
+    """根据启动配置组装 claude / codex / dsh 的命令行与环境变量，不执行。"""
     method = (launch_config.launch_method or "").lower()
     if method == "claude":
         return _build_claude(
@@ -43,6 +44,8 @@ def build_invocation(
         )
     if method == "codex":
         return _build_codex(launch_config, session_id=session_id, prompt=prompt, role_dir_text=role_dir_text)
+    if method == "dsh":
+        return _build_dsh(launch_config, prompt=prompt, role_dir_text=role_dir_text)
     raise LaunchError(f"unsupported launch_method: {launch_config.launch_method}")
 
 
@@ -114,6 +117,34 @@ def _build_codex(
     return LaunchInvocation(argv=argv, env=env)
 
 
+def _build_dsh(
+    config: LaunchConfig,
+    *,
+    prompt: str,
+    role_dir_text: str | None,
+) -> LaunchInvocation:
+    """组装 dsh headless 一次性会话命令。
+
+    DSH headless 模式以位置参数接收任务文本，运行后打印最终 assistant 消息并退出。
+    模型/Provider/API Key 由 ~/.dsh/settings.yaml 配置；launch_config 中的
+    api_key/base_url 通过环境变量传入（需在 settings.yaml 中引用对应 env 名）。
+    角色契约（SKILL.md）拼接到任务文本前面，因为 DSH 无 --system-prompt 参数。
+    """
+    argv = [DSH_BIN, "--profile", "headless"]
+    for extra in config.extra_args:
+        argv.append(extra)
+    combined = prompt
+    if role_dir_text:
+        combined = role_dir_text + "\n\n" + prompt
+    argv.append(combined)
+    env = {}
+    if config.api_key:
+        env["DSH_API_KEY"] = config.api_key
+    if config.base_url:
+        env["DSH_BASE_URL"] = config.base_url
+    return LaunchInvocation(argv=argv, env=env, stdin_prompt=None)
+
+
 def _combined_system_prompt(role_dir_text: str | None) -> str | None:
     if not role_dir_text:
         return None
@@ -182,6 +213,7 @@ class LocalRoleRunner:
             "pid": process.pid,
             "invocation": invocation,
             "process": process,
+            "stdin_prompt": invocation.stdin_prompt,
         }
 
     @staticmethod
@@ -191,5 +223,8 @@ class LocalRoleRunner:
             stdout, stderr = process.communicate(input=input_prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
-            stdout, stderr = process.communicate(input=input_prompt)
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
         return process.returncode, stdout or "", stderr or ""

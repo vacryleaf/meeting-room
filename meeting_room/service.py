@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -13,14 +14,12 @@ from .db import Database
 from .local_dispatch import (
     LocalDispatchError,
     LocalRoleDispatcher,
-    build_role_provision_message,
-    project_root_for_role,
-    read_role_dir_text,
+    build_join_message,
 )
 from .local_runner import LocalRoleRunner
 from .models import Lease, Role, Room, RoomMember, Task, extract_conversation_id, extract_meeting_notes
 from .repository import ConflictError, NotFoundError, Repository, dumps, request_hash
-from .schemas import LaunchConfigSpec, ResultSpec, RoleRegistrationSpec, TaskSpec, ValidationError, ensure_object, json_object
+from .schemas import LaunchConfigSpec, ResultSpec, RoleRegistrationSpec, TaskSpec, ValidationError, ensure_object
 from .session_dispatch import SessionDispatchError, SessionDispatcher
 from .state_machine import (
     ACTIVE_LEASE_STATES,
@@ -28,9 +27,7 @@ from .state_machine import (
     ROOM_CLOSED,
     ROOM_DRAINING,
     ROOM_OPEN,
-    ROLE_DRAINING,
     ROLE_IDLE,
-    ROLE_OFFLINE,
     ROLE_STALE,
     TASK_ASSIGNED,
     TASK_CANCELLED,
@@ -144,9 +141,7 @@ class MeetingRoomService:
         self.stop_background()
         self.db.close()
 
-    def register_role(self, role_id: str, token: str, capabilities: Iterable[str], concurrency_limit: int, *, role_name: str | None = None, role_dir: str | None = None, launch_config_id: str | None = None) -> dict[str, Any]:
-        if not token:
-            raise ValidationServiceError("role token must not be empty")
+    def register_role(self, role_id: str, token: str | None = None, capabilities: Iterable[str] = (), concurrency_limit: int = 1, *, role_name: str | None = None, role_dir: str | None = None, launch_config_id: str | None = None) -> dict[str, Any]:
         if concurrency_limit < 1:
             raise ValidationServiceError("concurrency_limit must be at least 1")
         if launch_config_id is not None:
@@ -154,7 +149,8 @@ class MeetingRoomService:
                 self.repo.get_launch_config(launch_config_id)
             except NotFoundError as exc:
                 raise ValidationServiceError(f"launch_config not found: {launch_config_id}") from exc
-        role = self.repo.upsert_role(role_id, hash_token(token), capabilities, concurrency_limit, self.clock(), role_name=role_name, role_dir=role_dir, launch_config_id=launch_config_id)
+        effective_token = token or f"named:{role_id}"
+        role = self.repo.upsert_role(role_id, hash_token(effective_token), capabilities, concurrency_limit, self.clock(), role_name=role_name, role_dir=role_dir, launch_config_id=launch_config_id)
         self._registered_roles.add(role_id)
         return role.to_dict(self.repo.active_lease_count(role_id))
 
@@ -165,9 +161,8 @@ class MeetingRoomService:
             raise ValidationServiceError(str(exc)) from exc
         role = self.register_role(
             spec.role_id,
-            spec.token,
-            spec.capabilities,
-            spec.concurrency_limit,
+            capabilities=spec.capabilities,
+            concurrency_limit=spec.concurrency_limit,
             role_name=spec.role_name,
             role_dir=spec.role_dir,
             launch_config_id=spec.launch_config_id,
@@ -176,11 +171,8 @@ class MeetingRoomService:
 
     def _register_configured_roles(self) -> None:
         for role_id, definition in self.config.role_definitions.items():
-            token = definition.get("token")
             capabilities = definition.get("capabilities", [])
             concurrency_limit = definition.get("concurrency_limit", 1)
-            if not isinstance(token, str) or not token:
-                raise ValueError(f"configured role {role_id} must define a non-empty token")
             if not isinstance(capabilities, list) or not all(isinstance(item, str) and item.strip() for item in capabilities):
                 raise ValueError(f"configured role {role_id} must define capabilities as a string array")
             if isinstance(concurrency_limit, bool) or not isinstance(concurrency_limit, int) or concurrency_limit < 1:
@@ -194,7 +186,7 @@ class MeetingRoomService:
                 raise ValueError(f"configured role {role_id} role_dir must be a string")
             if launch_config_id is not None and not isinstance(launch_config_id, str):
                 raise ValueError(f"configured role {role_id} launch_config_id must be a string")
-            self.register_role(role_id, token, capabilities, concurrency_limit, role_name=role_name, role_dir=role_dir, launch_config_id=launch_config_id)
+            self.register_role(role_id, capabilities=capabilities, concurrency_limit=concurrency_limit, role_name=role_name, role_dir=role_dir, launch_config_id=launch_config_id)
 
     def create_room(self, metadata: dict[str, Any], request_id: str) -> ServiceResponse:
         self._ensure_available_for_root()
@@ -202,11 +194,18 @@ class MeetingRoomService:
         if initiated_chat_id is not None and (not isinstance(initiated_chat_id, str) or not initiated_chat_id.strip()):
             raise ValidationServiceError("initiated_chat_id must be a non-empty string")
         room_metadata = {key: value for key, value in metadata.items() if key != "initiated_chat_id"}
+        project_dir = room_metadata.pop("project_dir", None)
+        if project_dir is None or not isinstance(project_dir, str) or not project_dir.strip():
+            project_dir = str(Path.cwd())
+        project_path = Path(project_dir).expanduser().resolve()
+        if not project_path.is_dir():
+            raise ValidationServiceError(f"project_dir does not exist or is not a directory: {project_dir}")
+        project = self.repo.upsert_project(str(project_path), self.clock())
         try:
-            room = self.repo.create_room(room_metadata, request_id, self.clock(), initiated_chat_id=initiated_chat_id)
+            room = self.repo.create_room(room_metadata, request_id, self.clock(), initiated_chat_id=initiated_chat_id, project_id=project.project_id)
         except (ConflictError, ValueError) as exc:
             raise ConflictServiceError(str(exc)) from exc
-        return self._response(201, {"room": room.to_dict()}, request_id)
+        return self._response(201, {"room": self._room_with_project(room), "project": project.to_dict()}, request_id)
 
     def get_room(self, room_id: str, request_id: str) -> ServiceResponse:
         try:
@@ -224,7 +223,7 @@ class MeetingRoomService:
         return self._response(
             200,
             {
-                "room": room.to_dict(),
+                "room": self._room_with_project(room),
                 "members": [member.to_dict() for member in self.repo.list_room_members(room_id)],
                 "tasks": task_dicts,
                 "meeting_notes": meeting_notes,
@@ -240,11 +239,22 @@ class MeetingRoomService:
         for room in rooms:
             tasks = self.repo.list_tasks(room.room_id)
             result.append({
-                **room.to_dict(),
+                **self._room_with_project(room),
                 "task_counts": self._task_counts(tasks),
                 "member_counts": self._member_counts(self.repo.list_room_members(room.room_id)),
             })
         return self._response(200, {"rooms": result}, request_id)
+
+    def _room_with_project(self, room: Room) -> dict[str, Any]:
+        result = room.to_dict()
+        if room.project_id is not None:
+            try:
+                project = self.repo.get_project(room.project_id)
+                result["project_dir"] = project.project_dir
+                result["project_name"] = project.name
+            except NotFoundError:
+                pass
+        return result
 
     def list_roles(self, request_id: str) -> ServiceResponse:
         roles = self.repo.list_roles()
@@ -349,8 +359,8 @@ class MeetingRoomService:
 
     def lookup_session(self, request_id: str, *, engine: str, chat_id: str) -> ServiceResponse:
         from .session_records import SessionRecordError, lookup_session
-        if engine not in {"claude", "codex"}:
-            raise ValidationServiceError("engine must be claude or codex")
+        if engine not in {"claude", "codex", "dsh"}:
+            raise ValidationServiceError("engine must be claude, codex or dsh")
         if not chat_id:
             raise ValidationServiceError("chat_id must be a non-empty string")
         try:
@@ -584,6 +594,15 @@ class MeetingRoomService:
             operation=lambda: self._close_room_response(room_id, request_id),
         )
 
+    def archive_room(self, room_id: str, request_id: str, *, idempotency_key: str) -> ServiceResponse:
+        return self._idempotent(
+            route=f"POST:/v1/rooms/{room_id}/archive",
+            key=idempotency_key,
+            body={},
+            request_id=request_id,
+            operation=lambda: self._archive_room_response(room_id, request_id),
+        )
+
     def heartbeat_role(self, role_id: str, body: Any, request_id: str, *, role_token: str) -> ServiceResponse:
         self._authenticate_role(role_id, role_token)
         data = ensure_object(body)
@@ -644,6 +663,28 @@ class MeetingRoomService:
             operation=lambda: self._submit_result_response(task_id, spec, role_id, request_id),
         )
 
+    def _accept_task_internal(self, task_id: str, request_id: str, *, role_id: str, idempotency_key: str, body: Any | None = None) -> ServiceResponse:
+        """Service-internal accept that bypasses role token auth (used by local CLI finalize)."""
+        data = ensure_object(body)
+        return self._idempotent(
+            route=f"POST:/v1/adapter/tasks/{task_id}/accept",
+            key=idempotency_key,
+            body={"role_id": role_id, **data},
+            request_id=request_id,
+            operation=lambda: self._accept_task_response(task_id, role_id, data, request_id),
+        )
+
+    def _submit_result_internal(self, task_id: str, body: Any, request_id: str, *, role_id: str, idempotency_key: str) -> ServiceResponse:
+        """Service-internal result submission that bypasses role token auth (used by local CLI finalize)."""
+        spec = self._result_spec(body)
+        return self._idempotent(
+            route=f"POST:/v1/adapter/tasks/{task_id}/result",
+            key=idempotency_key,
+            body=body,
+            request_id=request_id,
+            operation=lambda: self._submit_result_response(task_id, spec, role_id, request_id),
+        )
+
     def drain(self, request_id: str) -> ServiceResponse:
         with self._state_lock:
             self._draining = True
@@ -665,8 +706,8 @@ class MeetingRoomService:
             "shutdown_requested": self._shutdown_requested,
             "session_dispatch": {
                 "required": self.config.session_dispatch_required,
-                "configured": self.session_dispatcher.is_configured(),
                 "local_launch_enabled": self.config.local_launch_enabled,
+                "session_adapter_configured": self.session_dispatcher.is_configured(),
                 "roles": sorted(self.config.role_session_keys),
             },
         }
@@ -674,9 +715,7 @@ class MeetingRoomService:
     def ready(self) -> dict[str, Any]:
         if self._shutdown_requested:
             return {"status": "not_ready", "reason": "shutdown_requested"}
-        if self.config.session_dispatch_required and not (
-            self.session_dispatcher.is_configured() or self.local_dispatcher.is_configured()
-        ):
+        if self.config.session_dispatch_required and not self.local_dispatcher.is_configured():
             return {"status": "not_ready", "reason": "session_dispatch_not_configured"}
         return {"status": "ready", "draining": self._draining}
 
@@ -696,39 +735,12 @@ class MeetingRoomService:
             if role.status in {ROLE_IDLE, "BUSY"} and role.last_heartbeat is not None and timestamp - role.last_heartbeat > self.config.role_stale_after_seconds:
                 self.repo.set_role_status(role.role_id, ROLE_STALE, timestamp)
                 roles += 1
-        provisions = self._recover_stale_provisions(timestamp)
         for room in self._draining_rooms():
             if self._close_room_if_ready(room, timestamp):
                 closed += 1
         if self._draining and self._all_drained(timestamp):
             self._drained.set()
-        return {"outbox": outbox, "leases": leases, "roles": roles, "provisions": provisions, "rooms_closed": closed}
-
-    def _recover_stale_provisions(self, timestamp: float) -> int:
-        """委托会话因服务崩溃等原因迟迟未 finalize 时，超时收尾：相关覆盖任务 FAILED，outbox 置 DELIVERED。"""
-        recovered = 0
-        with self.db.transaction() as conn:
-            rows = conn.execute(
-                """SELECT * FROM outbox WHERE kind='ROLE_PROVISION' AND status IN ('PENDING','PROCESSING') AND created_at < ?""",
-                (timestamp - self.config.role_provision_timeout_seconds,),
-            ).fetchall()
-            for row in rows:
-                payload = json.loads(row["payload_json"])
-                request_id = f"recovery:provision:{row['outbox_id']}"
-                self.repo._event(
-                    conn, row["room_id"], row["aggregate_id"], "ROLE_PROVISION_TIMEOUT",
-                    {"role_id": payload.get("target_role_id")}, request_id, timestamp,
-                )
-                self._fail_tasks_covered_by_tx(
-                    conn, list(payload.get("capabilities") or []),
-                    {"code": "role_provision_timeout", "message": "role provisioning timed out"}, timestamp, request_id,
-                )
-                conn.execute(
-                    "UPDATE outbox SET status='DELIVERED', delivered_at=COALESCE(delivered_at,?), updated_at=? WHERE outbox_id=?",
-                    (timestamp, timestamp, row["outbox_id"]),
-                )
-                recovered += 1
-        return recovered
+        return {"outbox": outbox, "leases": leases, "roles": roles, "rooms_closed": closed}
 
     def dispatch_once(self) -> int:
         if self._draining:
@@ -742,15 +754,14 @@ class MeetingRoomService:
             assigned += 1
 
     def dispatch_session_once(self) -> int:
-        """把已分配任务投递给角色会话：优先本地 CLI 拉起，其次外部角色会话适配器。"""
-        if not (self.session_dispatcher.is_configured() or self.local_dispatcher.is_configured()):
+        """把已分配任务投递给角色会话：本地 CLI 一次性拉起（每任务新会话）。"""
+        if not self.local_dispatcher.is_configured():
             return 0
         role_ids = {role.role_id for role in self.repo.list_roles()}
-        role_ids.update(self.config.role_session_keys)
         dispatched = 0
         timestamp = self.clock()
         for role_id in sorted(role_ids):
-            if not (self.session_dispatcher.can_dispatch(role_id) or self.local_dispatcher.can_dispatch(role_id)):
+            if not self.local_dispatcher.can_dispatch(role_id):
                 continue
             try:
                 items = self.repo.claim_outbox_for_role(
@@ -760,25 +771,15 @@ class MeetingRoomService:
                     self.config.outbox_claim_timeout_seconds,
                 )
             except Exception:
+                logging.getLogger("meeting_room.dispatch").exception("failed to claim outbox for role %s", role_id)
                 continue
             for item in items:
                 try:
                     kind = item["kind"]
-                    ack_after_dispatch = True
                     if kind == "ROOM_INVITATION":
-                        if not self.session_dispatcher.can_dispatch(role_id):
-                            raise SessionDispatchError(f"role session adapter is not configured for role: {role_id}")
-                        result = self.session_dispatcher.send_room_invitation(
-                            role_id,
-                            item["payload"]["room"],
-                            item["payload"]["member"],
-                        )
-                        event_type = "ROOM_INVITATION_DISPATCHED"
+                        result, event_type = self._dispatch_room_invitation(item, role_id)
                     elif kind == "TASK_OFFER":
                         result, event_type = self._dispatch_task_offer(item, role_id)
-                    elif kind == "ROLE_PROVISION":
-                        result, event_type = self._dispatch_role_provision(item, role_id)
-                        ack_after_dispatch = False
                     else:
                         raise SessionDispatchError(f"unsupported outbox kind: {kind}")
                     self._record_dispatch_result(
@@ -787,8 +788,7 @@ class MeetingRoomService:
                         result,
                         event_type,
                     )
-                    if ack_after_dispatch:
-                        self.repo.ack_outbox_for_role(item["outbox_id"], role_id, self.clock())
+                    self.repo.ack_outbox_for_role(item["outbox_id"], role_id, self.clock())
                     self.repo.record_event(
                         item["room_id"],
                         item["aggregate_id"] if kind == "TASK_OFFER" else None,
@@ -828,37 +828,77 @@ class MeetingRoomService:
         return dispatched
 
     def _dispatch_task_offer(self, item: dict[str, Any], role_id: str) -> tuple[dict[str, Any], str]:
-        """投递 TASK_OFFER：优先按 launch_config 本地拉起角色会话，否则交给会话适配器。"""
-        if self.local_dispatcher.can_dispatch(role_id):
-            role = self.repo.get_role(role_id)
+        """投递 TASK_OFFER：按 launch_config 本地拉起角色的一次性执行会话（每任务新会话）。"""
+        if not self.local_dispatcher.can_dispatch(role_id):
+            raise LocalDispatchError(f"role has no local launch path: {role_id}")
+        role = self.repo.get_role(role_id)
+        try:
+            launch_config = self.repo.get_launch_config(role.launch_config_id) if role.launch_config_id else None
+        except NotFoundError:
+            launch_config = None
+        if launch_config is None:
+            raise LocalDispatchError(f"role {role_id} has no launch_config for local dispatch")
+        task = item["payload"]["task"]
+        prompt = (task.get("payload") or {}).get("prompt", "")
+        result = self.local_dispatcher.launch_offer(
+            role,
+            launch_config,
+            task=task,
+            lease=item["payload"]["lease"],
+            context=item["payload"].get("context") or {},
+            prompt=prompt,
+        )
+        if result.get("process") is not None:
+            threading.Thread(
+                target=self._finalize_local_session_after_exit,
+                args=(item, role_id, result),
+                daemon=True,
+            ).start()
+        return result, "LOCAL_SESSION_LAUNCHED"
+
+    def _dispatch_room_invitation(self, item: dict[str, Any], role_id: str) -> tuple[dict[str, Any], str]:
+        """投递 ROOM_INVITATION：本地拉起一次性会话执行 join（入房后即可被派发任务）。"""
+        if not self.local_dispatcher.can_dispatch(role_id):
+            raise LocalDispatchError(f"role has no local launch path: {role_id}")
+        role = self.repo.get_role(role_id)
+        try:
+            launch_config = self.repo.get_launch_config(role.launch_config_id) if role.launch_config_id else None
+        except NotFoundError:
+            launch_config = None
+        if launch_config is None:
+            raise LocalDispatchError(f"role {role_id} has no launch_config for local dispatch")
+        message = build_join_message(role_id, item["payload"]["room"], item["payload"]["member"], self.config)
+        project_dir = None
+        project_id = item["payload"]["room"].get("project_id")
+        if project_id:
             try:
-                launch_config = self.repo.get_launch_config(role.launch_config_id) if role.launch_config_id else None
+                project_dir = self.repo.get_project(project_id).project_dir
             except NotFoundError:
-                launch_config = None
-            if launch_config is None:
-                raise LocalDispatchError(f"role {role_id} has no launch_config for local dispatch")
-            task = item["payload"]["task"]
-            prompt = (task.get("payload") or {}).get("prompt", "")
-            result = self.local_dispatcher.launch_offer(
-                role,
-                launch_config,
-                task=task,
-                lease=item["payload"]["lease"],
-                context=item["payload"].get("context") or {},
-                prompt=prompt,
-            )
-            if result.get("process") is not None:
-                threading.Thread(
-                    target=self._finalize_local_session_after_exit,
-                    args=(item, role_id, result),
-                    daemon=True,
-                ).start()
-            return result, "LOCAL_SESSION_LAUNCHED"
-        return self.session_dispatcher.send_task_offer(
-            role_id,
-            item["payload"]["task"],
-            item["payload"]["lease"],
-        ), "SESSION_DISPATCHED"
+                pass
+        launched = self.local_dispatcher.runner.run_issued(
+            launch_config,
+            prompt=message,
+            chat_id=None,
+            role_dir_text=None,
+            executable_env={"MEETING_ROOM_ROLE_ID": role_id},
+            cwd=project_dir,
+            add_dirs=[project_dir] if project_dir else None,
+        )
+        process = launched.get("process")
+        if process is not None:
+            threading.Thread(
+                target=self._pump_local_session_stdin,
+                args=(process, message),
+                daemon=True,
+            ).start()
+        return {"session_id": launched["session_id"], "pid": launched["pid"], "conversation_id": None}, "ROOM_INVITATION_DISPATCHED"
+
+    def _pump_local_session_stdin(self, process: Any, prompt: str) -> None:
+        """一次性会话的 stdin 在 Popen 后才喂入；join 等单发会话由本线程负责喂提示并回收输出。"""
+        try:
+            LocalRoleRunner.wait_capture(process, input_prompt=prompt or None, timeout=self.config.lease_ttl_seconds + 30.0)
+        except Exception:
+            return
 
     def _finalize_local_session_after_exit(self, item: dict[str, Any], role_id: str, result: dict[str, Any]) -> None:
         """本地 CLI 会话是无状态单发执行器：运行即退出，由服务在退出后代表该角色会话完成 accept/result 收尾。"""
@@ -870,11 +910,12 @@ class MeetingRoomService:
         lease = item["payload"]["lease"]
         lease_id = lease["lease_id"]
         request_id = f"local-finalize:{task_id[:12]}"
-        prompt = (task.get("payload") or {}).get("prompt", "")
+        stdin_prompt = result.get("final_prompt") or (task.get("payload") or {}).get("prompt", "") or None
         timeout = self.config.lease_ttl_seconds + 30.0
         try:
-            returncode, stdout, stderr = LocalRoleRunner.wait_capture(process, input_prompt=prompt or None, timeout=timeout)
+            returncode, stdout, stderr = LocalRoleRunner.wait_capture(process, input_prompt=stdin_prompt, timeout=timeout)
         except Exception:
+            logging.getLogger("meeting_room.local_finalize").exception("failed to wait for local CLI process for task %s", task_id)
             return
         current_task = self.repo.get_task(task_id)
         current_lease = self.repo.get_lease(lease_id)
@@ -882,7 +923,7 @@ class MeetingRoomService:
             return
         if current_lease is None or current_lease.state not in ACTIVE_LEASE_STATES:
             return
-        token = self.config.role_auth_by_name and None or self.config.role_tokens.get(role_id)
+        token = None
         summary = (stdout or "").strip() or (stderr or "").strip()
         lines = summary.splitlines()
         failed_declared = lines and lines[0].strip().upper().startswith("STATUS: FAILED")
@@ -904,23 +945,22 @@ class MeetingRoomService:
             }
         try:
             if current_lease.state == LEASE_OFFERED:
-                self.accept_task(
+                self._accept_task_internal(
                     task_id,
                     request_id,
                     role_id=role_id,
-                    role_token=token,
                     idempotency_key=f"finalize-accept-{lease_id[:12]}",
                     body={},
                 )
-            self.submit_result(
+            self._submit_result_internal(
                 task_id,
                 body,
                 request_id,
                 role_id=role_id,
-                role_token=token,
                 idempotency_key=f"finalize-result-{lease_id[:12]}",
             )
         except Exception:
+            logging.getLogger("meeting_room.local_finalize").exception("failed to finalize local session for task %s", task_id)
             return
 
     def _record_dispatch_result(self, item: dict[str, Any], role_id: str, result: dict[str, Any], event_type: str) -> None:
@@ -955,16 +995,17 @@ class MeetingRoomService:
         timestamp = self.clock()
         with self.db.transaction() as conn:
             rows = conn.execute(
-                """SELECT t.* FROM tasks t JOIN rooms r ON r.room_id=t.room_id
+                """SELECT t.*, r.project_id AS room_project_id, p.project_dir AS project_dir
+                FROM tasks t JOIN rooms r ON r.room_id=t.room_id
+                LEFT JOIN projects p ON p.project_id=r.project_id
                 WHERE t.state='READY' AND r.status='OPEN'
                 ORDER BY t.priority DESC, t.created_at, t.task_id""",
             ).fetchall()
             for row in rows:
                 task = Task.from_row(row)
-                role = self._select_role(task, conn, timestamp)
-                if role is None:
-                    if self._provision_for_task(conn, task, timestamp) == "direct":
-                        role = self._select_role(task, conn, timestamp)
+                project_id = row["room_project_id"]
+                project_dir = row["project_dir"]
+                role = self._select_role(task, conn, timestamp, project_id=project_id)
                 if role is None:
                     continue
                 lease = self.repo.create_lease_tx(conn, task.task_id, task.room_id, role.role_id, task.attempt + 1, timestamp + self.config.lease_ttl_seconds, f"dispatch:{uuid.uuid4().hex}", timestamp)
@@ -973,7 +1014,7 @@ class MeetingRoomService:
                     (role.role_id, timestamp, task.task_id),
                 )
                 assigned_task = self.repo.get_task(task.task_id, conn)
-                self.repo._event(conn, task.room_id, task.task_id, "TASK_ASSIGNED", {"role_id": role.role_id, "lease_id": lease.lease_id, "attempt": task.attempt + 1}, f"dispatch:{lease.lease_id}", timestamp)
+                self.repo.record_event_tx(conn, task.room_id, task.task_id, "TASK_ASSIGNED", {"role_id": role.role_id, "lease_id": lease.lease_id, "attempt": task.attempt + 1}, f"dispatch:{lease.lease_id}", timestamp)
                 conn.execute("UPDATE roles SET status='BUSY', last_assigned_at=?, updated_at=? WHERE role_id=?", (timestamp, timestamp, role.role_id))
                 member_row = conn.execute("SELECT * FROM room_members WHERE room_id=? AND role_id=?", (task.room_id, role.role_id)).fetchone()
                 member = RoomMember.from_row(member_row) if member_row is not None else None
@@ -983,9 +1024,11 @@ class MeetingRoomService:
                     "task_id": task.task_id,
                     "lease_id": lease.lease_id,
                     "role_id": role.role_id,
-                    "session_key": (member.session_key if member else None) or self.session_dispatcher.session_key_for(role.role_id),
-                    "session_id": member.session_id if member else None,
-                    "conversation_id": (assigned_task.conversation_id if assigned_task.conversation_id else (member.conversation_id if member else None)),
+                    "project_id": project_id,
+                    "project_dir": project_dir,
+                    "session_key": self.session_dispatcher.session_key_for(role.role_id),
+                    "session_id": None,
+                    "conversation_id": None,
                     "adapter_base_url": self.config.adapter_base_url or f"http://{self.config.host}:{self.config.port}",
                 }
                 conn.execute(
@@ -1006,7 +1049,7 @@ class MeetingRoomService:
                 return True
         return False
 
-    def _select_role(self, task: Task, conn: Any, timestamp: float) -> Role | None:
+    def _select_role(self, task: Task, conn: Any, timestamp: float, *, project_id: str | None = None) -> Role | None:
         status_clause = "" if self.config.session_dispatch_required else " AND r.status IN ('IDLE','BUSY')"
         rows = conn.execute(
             f"SELECT r.* FROM roles r JOIN room_members m ON m.role_id=r.role_id AND m.room_id=? AND m.status='JOINED' WHERE 1=1{status_clause} ORDER BY COALESCE(r.last_assigned_at, 0), r.role_id",
@@ -1014,320 +1057,19 @@ class MeetingRoomService:
         ).fetchall()
         for row in rows:
             role = Role.from_row(row)
-            dispatchable = self.session_dispatcher.can_dispatch(role.role_id) or self.local_dispatcher.can_dispatch(role.role_id)
+            dispatchable = self.local_dispatcher.can_dispatch(role.role_id)
             if self.config.session_dispatch_required and not dispatchable:
                 continue
+            # 当 session_dispatch_required=True 且角色可本地拉起时，即使心跳过期（STALE）
+            # 仍允许选中：本地 CLI 每任务新会话，不依赖角色在线心跳。
             if role.last_heartbeat is None or timestamp - role.last_heartbeat > self.config.role_stale_after_seconds:
                 if not (self.config.session_dispatch_required and dispatchable):
                     continue
             if not set(task.capabilities).issubset(set(role.capabilities)):
                 continue
-            if self.repo.active_lease_count(role.role_id, conn) >= role.concurrency_limit:
+            if self.repo.active_lease_count(role.role_id, conn, project_id=project_id) >= role.concurrency_limit:
                 continue
             return role
-        return None
-
-    def _provision_for_task(self, conn: Any, task: Task, timestamp: float) -> str:
-        """任务 capabilities 无任何角色覆盖时的开通决策：优先委托给项目话事人，不可委托才直接创建。
-
-        返回状态仅用于可观测性（扫描循环不据此中断）：
-        - skip：已被覆盖 / 无法开通，任务保持 READY 不阻塞队列
-        - waiting：委托已 in-flight，去重不重复发
-        - delegated：已创建 ROLE_PROVISION 委托 outbox
-        - direct：回退直接创建空壳角色（多 cap / 无 dispatcher / 全局 cap 场景）
-        """
-        caps = sorted(set(task.capabilities))
-        if not caps:
-            return "skip"
-        for role in self.repo.list_roles(conn=conn):
-            if set(caps).issubset(set(role.capabilities)):
-                return "skip"
-        role_id = "_".join(c.replace(":", "_") for c in caps)
-        if len(caps) == 1:
-            project, _, sub = caps[0].partition(":")
-            if project and sub:
-                dispatcher_id = f"{project}_dispatcher"
-                launch_config_id = self._launch_config_for_provision(conn)
-                if launch_config_id is not None and self._dispatcher_dispatchable(dispatcher_id):
-                    if self._has_inflight_provision(conn, role_id):
-                        return "waiting"
-                    self._delegate_provision_tx(conn, task, timestamp, role_id=role_id, dispatcher_id=dispatcher_id, project=project, sub=sub, capabilities=caps, launch_config_id=launch_config_id)
-                    return "delegated"
-        return "direct" if self._auto_provision_role_for_task(conn, task, timestamp) else "skip"
-
-    def _dispatcher_dispatchable(self, dispatcher_id: str) -> bool:
-        try:
-            role = self.repo.get_role(dispatcher_id)
-        except NotFoundError:
-            return False
-        return role.launch_config_id is not None and self.local_dispatcher.can_dispatch(dispatcher_id)
-
-    def _has_inflight_provision(self, conn: Any, role_id: str) -> bool:
-        row = conn.execute(
-            "SELECT 1 FROM outbox WHERE kind='ROLE_PROVISION' AND dedupe_key=? AND status IN ('PENDING','PROCESSING')",
-            (f"role-provision:{role_id}",),
-        ).fetchone()
-        return row is not None
-
-    def _delegate_provision_tx(
-        self,
-        conn: Any,
-        task: Task,
-        timestamp: float,
-        *,
-        role_id: str,
-        dispatcher_id: str,
-        project: str,
-        sub: str,
-        capabilities: list[str],
-        launch_config_id: str,
-    ) -> None:
-        """在调用方事务（conn）内登记对项目话事人的角色开通委托，幂等（dedupe_key 唯一）。"""
-        payload = {
-            "type": "role_provision_request",
-            "target_role_id": role_id,
-            "role_name": sub,
-            "capabilities": capabilities,
-            "role_dir": str(Path.home() / "workspace" / project / ".role" / sub),
-            "launch_config_id": launch_config_id,
-            "dispatcher_role_id": dispatcher_id,
-            "project": project,
-            "sub": sub,
-            "room_id": task.room_id,
-            "source_task_id": task.task_id,
-        }
-        inserted = self.repo.insert_outbox_tx(
-            conn,
-            dedupe_key=f"role-provision:{role_id}",
-            kind="ROLE_PROVISION",
-            room_id=task.room_id,
-            target_role_id=dispatcher_id,
-            aggregate_id=task.task_id,
-            payload=payload,
-            timestamp=timestamp,
-        )
-        if inserted:
-            self.repo._event(conn, task.room_id, task.task_id, "ROLE_PROVISION_DELEGATED", payload, f"provision:{role_id}", timestamp)
-
-    def _dispatch_role_provision(self, item: dict[str, Any], dispatcher_id: str) -> tuple[dict[str, Any], str]:
-        """拉起项目话事人会话执行角色开通：创建 .role/<sub>/ 契约并注册目标角色。"""
-        if not self.local_dispatcher.can_dispatch(dispatcher_id):
-            raise LocalDispatchError(f"dispatcher role has no local launch path: {dispatcher_id}")
-        role = self.repo.get_role(dispatcher_id)
-        try:
-            launch_config = self.repo.get_launch_config(role.launch_config_id) if role.launch_config_id else None
-        except NotFoundError:
-            launch_config = None
-        if launch_config is None:
-            raise LocalDispatchError(f"dispatcher role {dispatcher_id} has no launch_config for role provisioning")
-        payload = item["payload"]
-        message = build_role_provision_message(
-            adapter_base=self.config.adapter_base_url or f"http://{self.config.host}:{self.config.port}",
-            dispatcher_role_id=dispatcher_id,
-            target_role_id=payload["target_role_id"],
-            role_name=payload.get("role_name") or payload.get("sub") or payload["target_role_id"],
-            capabilities=list(payload.get("capabilities") or []),
-            role_dir=payload.get("role_dir") or "",
-            launch_config_id=payload.get("launch_config_id") or launch_config.launch_config_id,
-            project=payload.get("project") or "",
-            sub=payload.get("sub") or "",
-        )
-        payload["prompt"] = message
-        role_dir_text = read_role_dir_text(role.role_dir) if role.role_dir else None
-        project_root = project_root_for_role(role.role_dir)
-        launched = self.local_dispatcher.runner.run_issued(
-            launch_config,
-            prompt=message,
-            chat_id=None,
-            role_dir_text=role_dir_text,
-            executable_env={"MEETING_ROOM_ROLE_ID": dispatcher_id, "MEETING_ROOM_DISPATCHER_TOKEN": self.config.dispatcher_token},
-            cwd=project_root,
-            add_dirs=[project_root] if project_root else None,
-        )
-        if launched.get("process") is not None:
-            threading.Thread(
-                target=self._finalize_role_provision_after_exit,
-                args=(item, dispatcher_id, launched),
-                daemon=True,
-            ).start()
-        return {"session_id": launched["session_id"], "pid": launched["pid"], "conversation_id": None}, "ROLE_PROVISION_LAUNCHED"
-
-    def _finalize_role_provision_after_exit(self, item: dict[str, Any], dispatcher_id: str, result: dict[str, Any]) -> None:
-        """本地 CLI 委托会话退出后收尾：成功则注册角色并接入有匹配任务的房间，失败则让覆盖任务 FAILED。"""
-        process = result.get("process")
-        if process is None:
-            return
-        payload = item["payload"]
-        target = payload["target_role_id"]
-        try:
-            returncode, stdout, stderr = LocalRoleRunner.wait_capture(
-                process, input_prompt=payload.get("prompt") or None, timeout=self.config.role_provision_timeout_seconds
-            )
-        except Exception:
-            return
-        summary = (stdout or "").strip() or (stderr or "").strip()
-        lines = summary.splitlines()
-        failed_declared = lines and lines[0].strip().upper().startswith("STATUS: FAILED")
-        succeeded = returncode == 0 and summary and not failed_declared
-        timestamp = self.clock()
-        request_id = f"role-provision:{target[:12]}:{item['outbox_id']}"
-        with self.db.transaction() as conn:
-            outbox_row = conn.execute("SELECT status FROM outbox WHERE outbox_id=?", (item["outbox_id"],)).fetchone()
-            if outbox_row is None or outbox_row["status"] not in {"PENDING", "PROCESSING"}:
-                return
-            capabilities = list(payload.get("capabilities") or [])
-            if succeeded:
-                self.repo.provision_role(
-                    conn,
-                    role_id=target,
-                    token_hash=hash_token(f"provisioned:{target}"),
-                    capabilities=capabilities,
-                    concurrency_limit=1,
-                    timestamp=timestamp,
-                    role_name=payload.get("role_name"),
-                    role_dir=payload.get("role_dir"),
-                    launch_config_id=payload.get("launch_config_id"),
-                )
-                for room_id in self._rooms_with_matching_ready_tasks(conn, capabilities):
-                    self.repo.ensure_joined_member(
-                        conn,
-                        room_id,
-                        target,
-                        {
-                            "type": "meeting_room.room_invitation",
-                            "room_id": room_id,
-                            "role_id": target,
-                            "invitation_id": f"invite_provision_{uuid.uuid4().hex}",
-                            "capabilities": capabilities,
-                            "session_key": f"agent:{target}:main",
-                        },
-                        session_key=f"agent:{target}:main",
-                        session_id=str(uuid.uuid4()),
-                        conversation_id=str(uuid.uuid4()),
-                        timestamp=timestamp,
-                    )
-                self.repo._event(
-                    conn, payload.get("room_id"), payload.get("source_task_id"), "ROLE_PROVISION_SUCCEEDED",
-                    {"role_id": target, "dispatcher_role_id": dispatcher_id, "role_dir": payload.get("role_dir")},
-                    request_id, timestamp,
-                )
-            else:
-                detail = ((lines[1:] and "\n".join(lines[1:]).strip()[:500]) or "role provision session declared failure")
-                self._fail_tasks_covered_by_tx(conn, capabilities, {"code": "role_provision_failed", "message": detail}, timestamp, request_id)
-                self.repo._event(
-                    conn, payload.get("room_id"), payload.get("source_task_id"), "ROLE_PROVISION_FAILED",
-                    {"role_id": target, "dispatcher_role_id": dispatcher_id, "error": detail},
-                    request_id, timestamp,
-                )
-            conn.execute(
-                "UPDATE outbox SET status='DELIVERED', delivered_at=COALESCE(delivered_at,?), updated_at=? WHERE outbox_id=?",
-                (timestamp, timestamp, item["outbox_id"]),
-            )
-
-    def _rooms_with_matching_ready_tasks(self, conn: Any, capabilities: list[str]) -> list[str]:
-        """open 房间里存在 capabilities 被给定能力集合覆盖的 READY 任务的房间列表。"""
-        role_caps = set(capabilities)
-        rows = conn.execute(
-            """SELECT DISTINCT t.room_id FROM tasks t JOIN rooms r ON r.room_id=t.room_id
-            WHERE t.state='READY' AND r.status='OPEN'""",
-        ).fetchall()
-        result = []
-        for row in rows:
-            room_id = row["room_id"]
-            task_rows = conn.execute("SELECT * FROM tasks WHERE room_id=? AND state='READY'", (room_id,)).fetchall()
-            if any(set(Task.from_row(tr).capabilities).issubset(role_caps) for tr in task_rows):
-                result.append(room_id)
-        return result
-
-    def _fail_tasks_covered_by_tx(self, conn: Any, capabilities: list[str], error: dict[str, Any], timestamp: float, request_id: str) -> int:
-        """把所有 open 房间内 capabilities 被给定能力集合覆盖的 READY 任务置 FAILED。"""
-        role_caps = set(capabilities)
-        failed = 0
-        rows = conn.execute(
-            """SELECT t.* FROM tasks t JOIN rooms r ON r.room_id=t.room_id
-            WHERE t.state='READY' AND r.status='OPEN'""",
-        ).fetchall()
-        for row in rows:
-            task = Task.from_row(row)
-            if not set(task.capabilities).issubset(role_caps):
-                continue
-            conn.execute(
-                "UPDATE tasks SET state='FAILED', error_json=?, updated_at=?, terminal_at=? WHERE task_id=?",
-                (dumps(error), timestamp, timestamp, task.task_id),
-            )
-            self.repo._event(conn, task.room_id, task.task_id, "TASK_FAILED", {"reason": "role_provision_failed"}, request_id, timestamp)
-            failed += 1
-        return failed
-
-    def _auto_provision_role_for_task(self, conn: Any, task: Task, timestamp: float) -> bool:
-        """任务 capabilities 无任何角色覆盖时，自动创建匹配角色并入房，使任务可被派发。
-
-        仅当出现能力缺口（已有角色 capability 无法覆盖任务能力）才创建，防止对
-        已规划角色自动扩权；创建动作全部在调用方事务（conn）内执行。
-        """
-        caps = sorted(set(task.capabilities))
-        if not caps:
-            return False
-        for role in self.repo.list_roles(conn=conn):
-            if set(caps).issubset(set(role.capabilities)):
-                return False
-        role_id = "_".join(c.replace(":", "_") for c in caps)
-        if not (self.session_dispatcher.can_dispatch(role_id) or self.local_dispatcher.can_dispatch(role_id)):
-            return False
-        role_dir = None
-        if len(caps) == 1 and ":" in caps[0]:
-            project, _, sub = caps[0].partition(":")
-            candidate = Path.home() / "workspace" / project / ".role" / sub
-            if candidate.is_dir():
-                role_dir = str(candidate)
-        launch_config_id = self._launch_config_for_provision(conn)
-        session_token = str(uuid.uuid4())
-        self.repo.provision_role(
-            conn,
-            role_id=role_id,
-            token_hash=hash_token(f"provisioned:{role_id}"),
-            capabilities=caps,
-            concurrency_limit=1,
-            timestamp=timestamp,
-            role_name=role_id,
-            role_dir=role_dir,
-            launch_config_id=launch_config_id,
-        )
-        self.repo.ensure_joined_member(
-            conn,
-            task.room_id,
-            role_id,
-            {
-                "type": "meeting_room.room_invitation",
-                "room_id": task.room_id,
-                "role_id": role_id,
-                "invitation_id": f"invite_provision_{uuid.uuid4().hex}",
-                "capabilities": caps,
-                "session_key": f"agent:{role_id}:main",
-            },
-            session_key=f"agent:{role_id}:main",
-            session_id=session_token,
-            conversation_id=session_token,
-            timestamp=timestamp,
-        )
-        self.repo._event(
-            conn,
-            task.room_id,
-            task.task_id,
-            "ROLE_AUTO_PROVISIONED",
-            {"role_id": role_id, "capabilities": caps, "launch_config_id": launch_config_id},
-            f"provision:{role_id}",
-            timestamp,
-        )
-        return True
-
-    def _launch_config_for_provision(self, conn: Any) -> str | None:
-        default = self.repo.get_default_launch_config(conn=conn)
-        if default is not None:
-            return default.launch_config_id
-        for config in self.repo.list_launch_configs(conn=conn):
-            if config.enabled and (config.launch_method or "").lower() == "claude":
-                return config.launch_config_id
         return None
 
     def _expired_leases(self, timestamp: float) -> list[Lease]:
@@ -1343,14 +1085,14 @@ class MeetingRoomService:
                 return
             task = self.repo.get_task(current.task_id, conn)
             conn.execute("UPDATE leases SET state='EXPIRED', released_at=?, reason=? WHERE lease_id=?", (timestamp, "lease_timeout", current.lease_id))
-            self.repo._event(conn, task.room_id, task.task_id, "LEASE_EXPIRED", {"lease_id": current.lease_id, "reason": "lease_timeout"}, request_id, timestamp)
+            self.repo.record_event_tx(conn, task.room_id, task.task_id, "LEASE_EXPIRED", {"lease_id": current.lease_id, "reason": "lease_timeout"}, request_id, timestamp)
             if task.state in {TASK_ASSIGNED, TASK_RUNNING}:
                 if task.attempt < task.max_attempts:
                     conn.execute("UPDATE tasks SET state='READY', assigned_role_id=NULL, updated_at=? WHERE task_id=?", (timestamp, task.task_id))
-                    self.repo._event(conn, task.room_id, task.task_id, "TASK_READY", {"reason": "lease_timeout", "attempt": task.attempt}, request_id, timestamp)
+                    self.repo.record_event_tx(conn, task.room_id, task.task_id, "TASK_READY", {"reason": "lease_timeout", "attempt": task.attempt}, request_id, timestamp)
                 else:
                     conn.execute("UPDATE tasks SET state='FAILED', assigned_role_id=NULL, error_json=?, updated_at=?, terminal_at=? WHERE task_id=?", (dumps({"code": "lease_timeout", "message": "lease expired too many times"}), timestamp, timestamp, task.task_id))
-                    self.repo._event(conn, task.room_id, task.task_id, "TASK_FAILED", {"reason": "lease_timeout"}, request_id, timestamp)
+                    self.repo.record_event_tx(conn, task.room_id, task.task_id, "TASK_FAILED", {"reason": "lease_timeout"}, request_id, timestamp)
             count = self.repo.active_lease_count(current.role_id, conn)
             conn.execute("UPDATE roles SET status=?, updated_at=? WHERE role_id=?", ("BUSY" if count else "IDLE", timestamp, current.role_id))
 
@@ -1375,7 +1117,7 @@ class MeetingRoomService:
             for row in rows:
                 task = Task.from_row(row)
                 conn.execute("UPDATE tasks SET state='FAILED', assigned_role_id=NULL, error_json=?, updated_at=?, terminal_at=? WHERE task_id=?", (dumps({"code": "room_close_timeout", "message": "room drain timed out"}), timestamp, timestamp, task.task_id))
-                self.repo._event(conn, room_id, task.task_id, "TASK_FAILED", {"reason": "room_close_timeout"}, f"recovery:close:{room_id}", timestamp)
+                self.repo.record_event_tx(conn, room_id, task.task_id, "TASK_FAILED", {"reason": "room_close_timeout"}, f"recovery:close:{room_id}", timestamp)
             conn.execute("UPDATE leases SET state='EXPIRED', released_at=?, reason=? WHERE room_id=? AND state IN ('OFFERED','ACCEPTED')", (timestamp, "room_close_timeout", room_id))
             conn.execute("UPDATE outbox SET status='DELIVERED', delivered_at=?, updated_at=? WHERE room_id=? AND status IN ('PENDING','PROCESSING')", (timestamp, timestamp, room_id))
 
@@ -1408,7 +1150,6 @@ class MeetingRoomService:
             invitations.append({
                 "role_id": role_id,
                 "invitation_id": invitation_id,
-                "session_key": self.session_dispatcher.session_key_for(role_id),
                 "invitation_payload": {
                     "type": "meeting_room.room_invitation",
                     "room_id": room_id,
@@ -1416,11 +1157,10 @@ class MeetingRoomService:
                     "invitation_id": invitation_id,
                     "context": context,
                     "capabilities": list(role.capabilities),
-                    "session_key": self.session_dispatcher.session_key_for(role_id),
                 },
             })
         try:
-            dispatch_to_role_ids = {role_id for role_id in role_ids if self.session_dispatcher.can_dispatch(role_id)}
+            dispatch_to_role_ids = {role_id for role_id in role_ids if self.local_dispatcher.can_dispatch(role_id)}
             members = self.repo.create_room_invitations(room_id, invitations, request_id, timestamp, dispatch_to_role_ids=dispatch_to_role_ids)
         except NotFoundError as exc:
             raise NotFoundServiceError(str(exc)) from exc
@@ -1477,12 +1217,12 @@ class MeetingRoomService:
                     (task_id, parent.room_id, parent.task_id, TASK_NEW, dumps(spec.payload), dumps(list(spec.capabilities)), spec.priority, 0, spec.max_attempts or self.config.max_task_attempts, parent.depth + 1,
                      extract_task_name(spec.payload), current_parent.assigned_role_id, current_parent.conversation_id, extract_conversation_id(spec.payload), timestamp, timestamp),
                 )
-                self.repo._event(conn, parent.room_id, task_id, "TASK_CREATED", {"parent_id": parent.task_id, "depth": parent.depth + 1}, request_id, timestamp)
+                self.repo.record_event_tx(conn, parent.room_id, task_id, "TASK_CREATED", {"parent_id": parent.task_id, "depth": parent.depth + 1}, request_id, timestamp)
                 conn.execute("UPDATE tasks SET state='READY', updated_at=? WHERE task_id=?", (timestamp, task_id))
-                self.repo._event(conn, parent.room_id, task_id, "TASK_READY", {}, request_id, timestamp)
+                self.repo.record_event_tx(conn, parent.room_id, task_id, "TASK_READY", {}, request_id, timestamp)
                 created.append(self.repo.get_task(task_id, conn))
             conn.execute("UPDATE tasks SET state='WAITING_CHILDREN', waiting_since=?, updated_at=? WHERE task_id=?", (timestamp, timestamp, parent.task_id))
-            self.repo._event(conn, parent.room_id, parent.task_id, "TASK_WAITING_CHILDREN", {"child_count": len(created)}, request_id, timestamp)
+            self.repo.record_event_tx(conn, parent.room_id, parent.task_id, "TASK_WAITING_CHILDREN", {"child_count": len(created)}, request_id, timestamp)
             active_leases = conn.execute(
                 "SELECT lease_id, role_id FROM leases WHERE task_id=? AND state IN ('OFFERED','ACCEPTED')",
                 (parent.task_id,),
@@ -1492,7 +1232,7 @@ class MeetingRoomService:
                     "UPDATE leases SET state='RELEASED', released_at=?, reason=? WHERE lease_id=?",
                     (timestamp, "parent_waiting_children", lease_row["lease_id"]),
                 )
-                self.repo._event(
+                self.repo.record_event_tx(
                     conn,
                     parent.room_id,
                     parent.task_id,
@@ -1518,7 +1258,7 @@ class MeetingRoomService:
             with self.db.transaction() as conn:
                 current = self.repo.get_task(task_id, conn)
                 conn.execute("UPDATE tasks SET state='CANCELLED', assigned_role_id=NULL, updated_at=?, terminal_at=? WHERE task_id=?", (self.clock(), self.clock(), task_id))
-                self.repo._event(conn, current.room_id, task_id, "TASK_CANCELLED", {"reason": "requested"}, request_id, self.clock())
+                self.repo.record_event_tx(conn, current.room_id, task_id, "TASK_CANCELLED", {"reason": "requested"}, request_id, self.clock())
                 conn.execute("UPDATE leases SET state='RELEASED', released_at=?, reason=? WHERE task_id=? AND state IN ('OFFERED','ACCEPTED')", (self.clock(), "task_cancelled", task_id))
             return self._response(200, {"task": self._get_task_or_raise(task_id).to_dict()}, request_id)
         except NotFoundError as exc:
@@ -1533,6 +1273,15 @@ class MeetingRoomService:
             raise ConflictServiceError(str(exc)) from exc
         self.recover_once()
         return self._response(202 if room.status != ROOM_CLOSED else 200, {"room": self.repo.get_room(room_id).to_dict()}, request_id)
+
+    def _archive_room_response(self, room_id: str, request_id: str) -> ServiceResponse:
+        try:
+            room = self.repo.archive_room(room_id, request_id, self.clock())
+        except NotFoundError as exc:
+            raise NotFoundServiceError(str(exc)) from exc
+        except (ConflictError, ValueError) as exc:
+            raise ConflictServiceError(str(exc)) from exc
+        return self._response(200, {"room": self.repo.get_room(room_id).to_dict()}, request_id)
 
     def _accept_task_response(self, task_id: str, role_id: str, data: dict[str, Any], request_id: str) -> ServiceResponse:
         try:
@@ -1613,10 +1362,10 @@ class MeetingRoomService:
             aggregate = {"children": [{"task_id": child.task_id, "state": child.state, "result": child.result, "error": child.error} for child in children]}
             if failures:
                 conn.execute("UPDATE tasks SET state='FAILED', result_json=?, error_json=?, updated_at=?, terminal_at=? WHERE task_id=?", (dumps(aggregate), dumps({"code": "child_failed", "failed_task_ids": [child.task_id for child in failures]}), self.clock(), self.clock(), parent_id))
-                self.repo._event(conn, parent.room_id, parent_id, "TASK_FAILED", {"reason": "child_failed", "failed_task_ids": [child.task_id for child in failures]}, request_id, self.clock())
+                self.repo.record_event_tx(conn, parent.room_id, parent_id, "TASK_FAILED", {"reason": "child_failed", "failed_task_ids": [child.task_id for child in failures]}, request_id, self.clock())
             else:
                 conn.execute("UPDATE tasks SET state='SUCCEEDED', result_json=?, updated_at=?, terminal_at=? WHERE task_id=?", (dumps(aggregate), self.clock(), self.clock(), parent_id))
-                self.repo._event(conn, parent.room_id, parent_id, "TASK_SUCCEEDED", {"reason": "children_complete"}, request_id, self.clock())
+                self.repo.record_event_tx(conn, parent.room_id, parent_id, "TASK_SUCCEEDED", {"reason": "children_complete"}, request_id, self.clock())
 
     def _idempotent(self, *, route: str, key: str, body: Any, request_id: str, operation: Callable[[], ServiceResponse]) -> ServiceResponse:
         if not key or len(key) > 256:
@@ -1667,17 +1416,16 @@ class MeetingRoomService:
 
     def _authenticate_role(self, role_id: str, token: str | None) -> Role:
         if self.config.role_auth_by_name:
+            # 无 token 模式：角色只按名字（X-Role-ID）鉴权，注册即信任。
             try:
                 return self.repo.get_role(role_id)
             except NotFoundError as exc:
                 raise UnauthorizedError("role authorization failed") from exc
-        if not token:
-            raise UnauthorizedError("role authorization failed")
         try:
             role = self.repo.get_role(role_id)
         except NotFoundError as exc:
             raise UnauthorizedError("role authorization failed") from exc
-        if hash_token(token) != role.token_hash:
+        if not token or hash_token(token) != role.token_hash:
             raise UnauthorizedError("role authorization failed")
         return role
 
@@ -1686,9 +1434,7 @@ class MeetingRoomService:
             raise UnavailableError("service is draining")
 
     def _ensure_session_dispatch_ready(self) -> None:
-        if self.config.session_dispatch_required and not (
-            self.session_dispatcher.is_configured() or self.local_dispatcher.is_configured()
-        ):
+        if self.config.session_dispatch_required and not self.local_dispatcher.is_configured():
             raise UnavailableError("session dispatch is not configured")
 
     def _ensure_available_for_child(self, parent: Task) -> None:
@@ -1711,7 +1457,7 @@ class MeetingRoomService:
             try:
                 self.dispatch_once()
             except Exception:
-                pass
+                logging.getLogger("meeting_room.dispatch").exception("dispatch loop error")
             self._stop.wait(self.config.dispatch_interval_seconds)
 
     def _recovery_loop(self) -> None:
@@ -1719,5 +1465,5 @@ class MeetingRoomService:
             try:
                 self.recover_once()
             except Exception:
-                pass
+                logging.getLogger("meeting_room.recovery").exception("recovery loop error")
             self._stop.wait(self.config.recovery_interval_seconds)

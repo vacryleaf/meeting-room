@@ -88,9 +88,32 @@ def extract_task_name(payload: dict[str, Any]) -> str | None:
 
 
 @dataclass(frozen=True)
+class Project:
+    project_id: str
+    project_dir: str
+    name: str
+    created_at: float
+    updated_at: float
+
+    @classmethod
+    def from_row(cls, row: Any) -> "Project":
+        return cls(row["project_id"], row["project_dir"], row["name"], row["created_at"], row["updated_at"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "project_dir": self.project_dir,
+            "name": self.name,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(frozen=True)
 class Room:
     room_id: str
     status: str
+    project_id: str | None
     metadata: dict[str, Any]
     initiated_chat_id: str | None
     created_at: float
@@ -100,12 +123,13 @@ class Room:
 
     @classmethod
     def from_row(cls, row: Any) -> "Room":
-        return cls(row["room_id"], row["status"], decode_json(row["metadata_json"], {}), row["initiated_chat_id"], row["created_at"], row["updated_at"], row["close_requested_at"], row["close_deadline"])
+        return cls(row["room_id"], row["status"], row["project_id"], decode_json(row["metadata_json"], {}), row["initiated_chat_id"], row["created_at"], row["updated_at"], row["close_requested_at"], row["close_deadline"])
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "room_id": self.room_id,
             "status": self.status,
+            "project_id": self.project_id,
             "metadata": self.metadata,
             "initiated_chat_id": self.initiated_chat_id,
             "meeting_notes": extract_meeting_notes(self.metadata),

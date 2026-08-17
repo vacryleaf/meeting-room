@@ -103,15 +103,15 @@ class LocalDispatchTest(unittest.TestCase):
         self.assertEqual(len(self.runner.launched), 1)
         record = self.runner.launched[0]
         self.assertEqual(record["launch_config"].launch_config_id, self.launch_config_id)
-        self.assertEqual(record["env"]["MEETING_ROOM_ROLE_TOKEN"], self.role_token)
-        self.assertEqual(record["env"]["MEETING_ROOM_ROLE_ID"], "knowledge_admin")
+        self.assertEqual(record["env"].get("MEETING_ROOM_ROLE_ID"), "knowledge_admin")
+        self.assertNotIn("MEETING_ROOM_ROLE_TOKEN", record["env"])
         self.assertEqual(record["role_dir_text"], "# 知识库管理员\n审查并维护正式知识库。")
-        self.assertIsNone(record["cwd"])
-        self.assertIsNone(record["add_dirs"])
+        self.assertEqual(record["cwd"], str(Path.cwd()))
+        self.assertEqual(record["add_dirs"], [str(Path.cwd())])
         prompt = record["prompt"]
         self.assertIn(task_id, prompt)
         self.assertIn("描述 fqz 项目是做什么的", prompt)
-        self.assertIn("MEETING_ROOM_ROLE_TOKEN", prompt)
+        self.assertIn("X-Role-ID", prompt)
         self.assertIn("/accept", prompt)
         self.assertIn("/result", prompt)
         self.assertNotIn(self.role_token, prompt)
@@ -139,48 +139,56 @@ class LocalDispatchTest(unittest.TestCase):
         )
         self.assertEqual(completed.body["task"]["state"], "SUCCEEDED")
 
-    def test_launch_reuses_task_conversation_id_and_session_key(self):
+    def test_launch_uses_new_session_per_task(self):
         task_id = self._task_in_room(prefix="conv")
+        # 任务即便携带 conversation_id，拉起也是每任务新会话（chat_id=None）
         with self.service.db.transaction() as conn:
             conn.execute("UPDATE tasks SET conversation_id=? WHERE task_id=?", ("conv-local-001", task_id))
         self.service.dispatch_once()
         record = self.runner.launched[0]
-        self.assertEqual(record["chat_id"], "conv-local-001")
+        self.assertIsNone(record["chat_id"])
         dispatched = self.service.repo.get_task(task_id)
-        self.assertEqual(dispatched.session_id, "conv-local-001")
+        self.assertEqual(dispatched.session_id, "fake-session-0001")
 
-    def test_project_role_launch_gets_cwd_and_add_dir(self):
+    def test_global_role_launch_gets_cwd_add_dir_and_project_overlay(self):
         proj_root = self.tmp_root / "fqz"
-        skill_dir = proj_root / ".role" / "researcher"
-        skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text("# fqz 项目研究员", encoding="utf-8")
-        proj_token = "fqz-researcher-token"
-        self.service.config.role_tokens["fqz_researcher"] = proj_token
+        (proj_root / ".role").mkdir(parents=True)
+        (proj_root / ".role" / "researcher.md").write_text(
+            "# fqz 项目研究员契约\n本地数据目录 data/fqz。", encoding="utf-8"
+        )
+        global_researcher = self.tmp_root / "global_researcher"
+        global_researcher.mkdir()
+        (global_researcher / "SKILL.md").write_text("# 全局研究员\n通用调研契约。", encoding="utf-8")
         self.service.register_role(
-            "fqz_researcher",
-            proj_token,
-            ["fqz:researcher"],
+            "researcher",
+            "researcher-token",
+            ["research"],
             1,
-            role_dir=str(skill_dir),
+            role_dir=str(global_researcher),
             launch_config_id=self.launch_config_id,
         )
-        room_id = self.service.create_room({}, "pr-room").body["room"]["room_id"]
-        invite_and_join(self.service, room_id, "fqz_researcher", proj_token, prefix="pr")
+        room = self.service.create_room(
+            {"name": "fqz-room", "project_dir": str(proj_root)}, "pr-room"
+        ).body["room"]
+        self.assertEqual(room["project_id"], "fqz")
+        invite_and_join(self.service, room["room_id"], "researcher", "researcher-token", prefix="pr")
         task = self.service.create_task(
-            room_id,
-            {"payload": {"prompt": "调研 fqz"}, "capabilities": ["fqz:researcher"]},
+            room["room_id"],
+            {"payload": {"prompt": "调研 fqz"}, "capabilities": ["research"]},
             "pr-task",
             idempotency_key="pr-task-key",
         ).body["task"]
         self.assertEqual(self.service.dispatch_once(), 1)
         record = self.runner.launched[0]
-        self.assertEqual(record["role_dir_text"], "# fqz 项目研究员")
+        self.assertIn("# 全局研究员", record["role_dir_text"])
+        self.assertIn("# fqz 项目研究员契约", record["role_dir_text"])
+        self.assertIn("data/fqz", record["role_dir_text"])
         self.assertEqual(record["cwd"], str(proj_root))
         self.assertEqual(record["add_dirs"], [str(proj_root)])
 
-    def test_local_dispatch_without_plaintext_token_is_not_configured(self):
+    def test_dispatch_requires_local_launch_enabled(self):
         service = MeetingRoomService(
-            Config(db_path=":memory:", dispatcher_token="dispatch"),
+            Config(db_path=":memory:", dispatcher_token="dispatch", local_launch_enabled=False),
             database=Database(":memory:"),
         )
         try:
@@ -215,7 +223,7 @@ class LocalDispatchTest(unittest.TestCase):
         self.assertGreater(outbox["available_at"], outbox["updated_at"])
         self.assertEqual(len(events), 1)
 
-    def test_invite_local_only_role_skips_room_invitation_outbox(self):
+    def test_invite_local_role_dispatches_room_join_locally(self):
         room_id = self.service.create_room({}, "ir-room").body["room"]["room_id"]
         self.service.invite_room_members(
             room_id,
@@ -225,15 +233,18 @@ class LocalDispatchTest(unittest.TestCase):
         )
         with self.service.db.read() as conn:
             outboxes = conn.execute("SELECT * FROM outbox WHERE kind='ROOM_INVITATION'").fetchall()
-        self.assertEqual(len(outboxes), 0)
-        self.service.dispatch_session_once()
+        # 本地可派发角色：邀请进入 outbox，由本地 CLI 一次性会话执行 join
+        self.assertEqual(len(outboxes), 1)
+        self.assertEqual(self.service.dispatch_session_once(), 1)
+        self.assertEqual(len(self.runner.launched), 1)
+        self.assertIn(f"/v1/adapter/rooms/{room_id}/join", self.runner.launched[0]["prompt"])
         with self.service.db.read() as conn:
             failed = conn.execute("SELECT event_type FROM events WHERE event_type='SESSION_DISPATCH_FAILED'").fetchall()
         self.assertEqual(len(failed), 0)
 
 
 class LocalDispatchMessageTest(unittest.TestCase):
-    def test_offer_message_carries_ids_and_uses_env_token_placeholder(self):
+    def test_offer_message_carries_ids_and_uses_name_header(self):
         config = Config()
         message = build_local_offer_message(
             "knowledge_admin",
@@ -244,18 +255,17 @@ class LocalDispatchMessageTest(unittest.TestCase):
         )
         self.assertIn("task_abc", message)
         self.assertIn("lease_xyz", message)
-        self.assertIn("MEETING_ROOM_ROLE_TOKEN", message)
+        self.assertIn("X-Role-ID: knowledge_admin", message)
         self.assertIn("/v1/adapter/tasks/task_abc/accept", message)
         self.assertIn("/v1/adapter/tasks/task_abc/result", message)
 
-    def test_dispatcher_can_dispatch_requires_plaintext_token(self):
-        launcher = LocalRoleDispatcher(Config())
-        self.assertFalse(launcher.can_dispatch("knowledge_admin"))
+    def test_dispatcher_can_dispatch_follows_local_launch_enabled(self):
+        launcher = LocalRoleDispatcher(Config(local_launch_enabled=False))
         self.assertFalse(launcher.is_configured())
-        launcher = LocalRoleDispatcher(Config(role_tokens={"knowledge_admin": "x"}))
+        self.assertFalse(launcher.can_dispatch("knowledge_admin"))
+        launcher = LocalRoleDispatcher(Config())
         self.assertTrue(launcher.is_configured())
         self.assertTrue(launcher.can_dispatch("knowledge_admin"))
-        self.assertFalse(launcher.can_dispatch("main"))
 
     def test_name_only_auth_dispatch_and_accept_without_token(self):
         launcher = LocalRoleDispatcher(Config(role_auth_by_name=True))
@@ -315,23 +325,6 @@ class ProjectRootTest(unittest.TestCase):
 
     def test_missing_or_empty_role_dir_returns_none(self):
         self.assertIsNone(project_root_for_role(None))
-
-
-def test_invite_local_only_role_skips_room_invitation_outbox(self):
-        room_id = self.service.create_room({}, "ir-room").body["room"]["room_id"]
-        self.service.invite_room_members(
-            room_id,
-            {"role_ids": ["knowledge_admin"], "context": {"source": "test"}},
-            "ir-invite-request",
-            idempotency_key="ir-invite-key",
-        )
-        with self.service.db.read() as conn:
-            outboxes = conn.execute("SELECT * FROM outbox WHERE kind='ROOM_INVITATION'").fetchall()
-        self.assertEqual(len(outboxes), 0)
-        self.service.dispatch_session_once()
-        with self.service.db.read() as conn:
-            failed = conn.execute("SELECT event_type FROM events WHERE event_type='SESSION_DISPATCH_FAILED'").fetchall()
-        self.assertEqual(len(failed), 0)
 
 
 if __name__ == "__main__":

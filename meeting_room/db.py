@@ -9,9 +9,18 @@ from typing import Iterator
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    project_dir TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rooms (
     room_id TEXT PRIMARY KEY,
     status TEXT NOT NULL,
+    project_id TEXT REFERENCES projects(project_id),
     metadata_json TEXT NOT NULL,
     initiated_chat_id TEXT,
     created_at REAL NOT NULL,
@@ -227,6 +236,7 @@ class Database:
         })
         add_columns("rooms", {
             "initiated_chat_id": "TEXT",
+            "project_id": "TEXT REFERENCES projects(project_id)",
         })
         add_columns("roles", {
             "role_name": "TEXT",

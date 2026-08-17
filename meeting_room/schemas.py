@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 
 class ValidationError(ValueError):
     pass
 
 
-LAUNCH_METHODS = {"codex", "claude"}
+LAUNCH_METHODS = {"codex", "claude", "dsh"}
 
 
 @dataclass(frozen=True)
@@ -31,12 +31,12 @@ class LaunchConfigSpec:
         name = optional_string(data, "name", max_length=128)
         launch_method = optional_string(data, "launch_method", max_length=16)
         if launch_method is not None and launch_method.lower() not in LAUNCH_METHODS:
-            raise ValidationError("launch_method must be codex or claude")
+            raise ValidationError("launch_method must be codex, claude or dsh")
         if not partial:
             if not name:
                 raise ValidationError("name must be a non-empty string")
             if not launch_method:
-                raise ValidationError("launch_method must be codex or claude")
+                raise ValidationError("launch_method must be codex, claude or dsh")
         model = optional_string(data, "model", max_length=256)
         base_url = optional_string(data, "base_url", max_length=512)
         api_key = optional_string(data, "api_key", max_length=512)
@@ -60,7 +60,6 @@ class LaunchConfigSpec:
 @dataclass(frozen=True)
 class RoleRegistrationSpec:
     role_id: str
-    token: str
     capabilities: tuple[str, ...]
     concurrency_limit: int = 1
     role_name: str | None = None
@@ -71,13 +70,13 @@ class RoleRegistrationSpec:
     def from_payload(cls, value: Any) -> "RoleRegistrationSpec":
         data = ensure_object(value)
         role_id = required_string(data, "role_id", max_length=128)
-        token = required_string(data, "token", max_length=512)
+        token = optional_string(data, "token", max_length=512)
         capabilities = tuple(string_list(data, "capabilities"))
         limit = bounded_int(data, "concurrency_limit", 1, 1, 1024)
         role_name = optional_string(data, "role_name", max_length=128)
         role_dir = optional_string(data, "role_dir", max_length=1024)
         launch_config_id = optional_string(data, "launch_config_id", max_length=128)
-        return cls(role_id, token, capabilities, limit, role_name, role_dir, launch_config_id)
+        return cls(role_id, capabilities, limit, role_name, role_dir, launch_config_id)
 
 
 def ensure_object(value: Any, field: str = "body") -> dict[str, Any]:

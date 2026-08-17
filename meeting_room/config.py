@@ -35,7 +35,6 @@ class Config:
     recovery_interval_seconds: float = 1.0
     dispatch_interval_seconds: float = 0.25
     close_timeout_seconds: float = 60.0
-    role_provision_timeout_seconds: float = 300.0
     max_task_attempts: int = 3
     max_child_depth: int = 3
     max_children_per_task: int = 32
@@ -120,7 +119,6 @@ class Config:
             recovery_interval_seconds=float(os.environ.get("MEETING_ROOM_RECOVERY_INTERVAL", "1")),
             dispatch_interval_seconds=float(os.environ.get("MEETING_ROOM_DISPATCH_INTERVAL", "0.25")),
             close_timeout_seconds=float(os.environ.get("MEETING_ROOM_CLOSE_TIMEOUT", "60")),
-            role_provision_timeout_seconds=float(os.environ.get("MEETING_ROOM_ROLE_PROVISION_TIMEOUT", "300")),
             max_task_attempts=int(os.environ.get("MEETING_ROOM_MAX_TASK_ATTEMPTS", "3")),
             max_child_depth=int(os.environ.get("MEETING_ROOM_MAX_CHILD_DEPTH", "3")),
             max_children_per_task=int(os.environ.get("MEETING_ROOM_MAX_CHILDREN", "32")),

@@ -204,17 +204,12 @@
   }
 
   async function loadRoles() {
-    if (!state.token) {
-      state.roles = [];
-      renderRoomRoleOptions();
-      return;
-    }
     try {
       state.roles = (await api("/v1/roles")).roles || [];
-      els.connectionMessage.textContent = "已连接控制面；角色概览和写操作可用。";
+      els.connectionMessage.textContent = "已连接控制面；角色只读可见，写操作需调度方 Token。";
     } catch (error) {
       state.roles = [];
-      els.connectionMessage.textContent = `Token 未通过调度方鉴权：${error.message}`;
+      els.connectionMessage.textContent = `角色列表加载失败：${error.message}`;
     }
     renderRoomRoleOptions();
   }
@@ -329,11 +324,11 @@
   function renderMetrics() {
     const tasks = state.selectedRoom?.tasks || [];
     const running = tasks.filter((task) => ["ASSIGNED", "RUNNING"].includes(task.state)).length;
-    const onlineRoles = state.roles.filter((role) => ["IDLE", "BUSY"].includes(role.status)).length;
+    const joinedMembers = (state.selectedRoom?.members || []).filter((member) => member.status === "JOINED").length;
     $("metric-rooms").textContent = String(state.rooms.length);
     $("metric-tasks").textContent = String(tasks.length);
     $("metric-running").textContent = String(running);
-    $("metric-roles").textContent = state.token ? String(onlineRoles) : "—";
+    $("metric-roles").textContent = String(joinedMembers);
     $("metric-tasks-caption").textContent = state.selectedRoom ? "当前会议室" : "选择会议室后查看";
   }
 
@@ -354,16 +349,20 @@
     els.roomId.textContent = room.room_id;
     els.roomStatus.textContent = room.status;
     els.roomStatus.className = `status-badge ${String(room.status).toLowerCase()}`;
-    els.roomMeta.innerHTML = Object.entries(room.metadata || {})
+    const metaChips = Object.entries(room.metadata || {})
       .filter(([key, value]) => key !== "name" && valueIsDisplayable(value))
       .slice(0, 5)
-      .map(([key, value]) => `<span class="meta-chip"><strong>${escapeHtml(key)}</strong> ${escapeHtml(typeof value === "object" ? JSON.stringify(value) : value)}</span>`)
-      .join("");
+      .map(([key, value]) => `<span class="meta-chip"><strong>${escapeHtml(key)}</strong> ${escapeHtml(typeof value === "object" ? JSON.stringify(value) : value)}</span>`);
+    const projectChips = [];
+    if (room.project_id) projectChips.push(`<span class="meta-chip"><strong>项目</strong> ${escapeHtml(room.project_id)}</span>`);
+    if (room.project_dir) projectChips.push(`<span class="meta-chip"><strong>项目目录</strong> ${escapeHtml(room.project_dir)}</span>`);
+    els.roomMeta.innerHTML = projectChips.concat(metaChips).join("");
     els.roomCreatedAt.textContent = formatTime(room.created_at);
     els.roomUpdatedAt.textContent = formatTime(room.updated_at);
     els.roomCloseDeadline.textContent = formatTime(room.close_deadline);
     els.roomInitiatedChat.textContent = room.initiated_chat_id || "—";
     $("close-room").disabled = room.status !== "OPEN";
+    $("archive-room").disabled = room.status !== "CLOSED";
     renderMeetingNotes(detail.meeting_notes ?? room.meeting_notes);
     renderTaskLeaderboard(detail.task_leaderboard || []);
     renderTasks(detail.tasks || []);
@@ -425,21 +424,31 @@
   }
 
   function renderRoles() {
-    els.roleList.innerHTML = state.roles.map((role) => {
-      const status = String(role.status || "OFFLINE").toLowerCase();
-      return `<div class="role-item"><div class="role-avatar">${escapeHtml(initials(role.role_id))}</div><div class="role-main"><strong title="${escapeHtml(role.role_id)}">${escapeHtml(role.role_id)}</strong><span>${escapeHtml((role.capabilities || []).join(" · ") || "无能力标签")} · ${role.active_leases}/${role.concurrency_limit}</span></div><div class="role-state ${status}"><i class="status-dot"></i>${escapeHtml(role.status)}</div></div>`;
+    const detail = state.selectedRoom;
+    const members = detail?.members || [];
+    els.roleEmpty.classList.toggle("hidden", members.length !== 0);
+    if (!members.length) {
+      els.roleList.innerHTML = "";
+      const emptyTitle = els.roleEmpty.querySelector("strong");
+      const emptyText = els.roleEmpty.querySelector("span");
+      if (detail) {
+        emptyTitle.textContent = "本会议室暂无角色";
+        emptyText.textContent = "可点击“邀请角色”邀请全局角色入会，入会后才能接收本室任务。";
+      } else {
+        emptyTitle.textContent = "选择会议室查看其角色";
+        emptyText.textContent = "在左侧选择一个会议室，这里展示该会议室内已入会或受邀的角色。";
+      }
+      return;
+    }
+    els.roleList.innerHTML = members.map((member) => {
+      const status = String(member.status || "INVITED").toLowerCase();
+      const joinedAt = member.joined_at ? `已入会 · ${escapeHtml(formatTime(member.joined_at, "刚刚"))}` : "已邀请，等待入会";
+      return `<div class="role-item"><div class="role-avatar">${escapeHtml(initials(member.role_id))}</div><div class="role-main"><strong title="${escapeHtml(member.role_id)}">${escapeHtml(member.role_id)}</strong><span>${joinedAt}</span></div><div class="role-state ${status}"><i class="status-dot"></i>${escapeHtml(member.status || "INVITED")}</div></div>`;
     }).join("");
-    els.roleEmpty.classList.toggle("hidden", state.roles.length !== 0);
   }
 
   function renderRoomRoleOptions() {
     const selected = new Set([...document.querySelectorAll('input[name="room-role"]:checked')].map((input) => input.value));
-    if (!state.token) {
-      els.roomRoleOptions.innerHTML = "";
-      els.roomRoleEmpty.textContent = "输入调度方 Token 后加载可邀请角色。";
-      els.roomRoleEmpty.classList.remove("hidden");
-      return;
-    }
     if (!state.roles.length) {
       els.roomRoleOptions.innerHTML = "";
       els.roomRoleEmpty.textContent = "当前没有已注册角色。";
@@ -451,7 +460,7 @@
       const checked = selected.has(role.role_id) ? " checked" : "";
       return `<label class="role-option"><input type="checkbox" name="room-role" value="${escapeHtml(role.role_id)}"${checked}><span class="role-option-body"><strong>${escapeHtml(role.role_id)}</strong><small>${escapeHtml(capabilities)} · ${escapeHtml(role.status || "OFFLINE")}</small></span></label>`;
     }).join("");
-    els.roomRoleEmpty.textContent = "会议室创建成功后将逐个调用邀请 API；角色必须自行入会后才能接收任务。";
+    els.roomRoleEmpty.textContent = "角色必须自行入会后才能接收任务；本页发出邀请需要调度方 Token。";
     els.roomRoleEmpty.classList.remove("hidden");
   }
 
@@ -495,6 +504,8 @@
     try {
       const metadata = { name };
       if (purpose) metadata.purpose = purpose;
+      const projectDir = $("room-project-dir").value.trim();
+      if (projectDir) metadata.project_dir = projectDir;
       const created = await api("/v1/rooms", { method: "POST", body: metadata });
       roomId = created.room?.room_id || null;
       if (roomId && selectedRoleIds.length) {
@@ -562,6 +573,17 @@
     try {
       await api(`/v1/rooms/${encodeURIComponent(room.room_id)}/close`, { method: "POST", headers: { "Idempotency-Key": randomKey("web-close") }, body: {} });
       showToast("会议室已进入 DRAINING");
+      await loadDashboard();
+    } catch (error) { showToast(error.message, "error"); showError(error.message); }
+  }
+
+  async function archiveRoom() {
+    if (!state.selectedRoom?.room) return;
+    const room = state.selectedRoom.room;
+    if (!window.confirm(`确认归档会议室“${room.metadata?.name || room.room_id}”？归档后该会议室从列表隐藏，数据保留以作审计。`)) return;
+    try {
+      await api(`/v1/rooms/${encodeURIComponent(room.room_id)}/archive`, { method: "POST", headers: { "Idempotency-Key": randomKey("web-archive") }, body: {} });
+      showToast("会议室已归档");
       await loadDashboard();
     } catch (error) { showToast(error.message, "error"); showError(error.message); }
   }
@@ -644,7 +666,7 @@
   }
 
   function renderRoleManage() {
-    if (!state.token) {
+    if (!state.roles.length) {
       els.roleManageBody.replaceChildren();
       els.roleManageEmpty.classList.remove("hidden");
       els.roleManageEmpty.querySelector("strong").textContent = "暂无角色";
@@ -831,7 +853,7 @@
   async function showSession(chatId, engine = "claude") {
     openModal("session-modal");
     $("session-modal-title").textContent = `会话记录 · ${chatId}`;
-    els.sessionTabs.innerHTML = ['claude', 'codex'].map((item) => `<button class="session-tab ${item === engine ? "active" : ""}" type="button" data-session-engine="${item}" data-session-chat="${escapeHtml(chatId)}">${item}</button>`).join("");
+    els.sessionTabs.innerHTML = ['claude', 'codex', 'dsh'].map((item) => `<button class="session-tab ${item === engine ? "active" : ""}" type="button" data-session-engine="${item}" data-session-chat="${escapeHtml(chatId)}">${item}</button>`).join("");
     els.sessionContent.innerHTML = '<div class="empty-state"><span>加载会话记录…</span></div>';
     try {
       const result = await api(`/v1/sessions/lookup?engine=${encodeURIComponent(engine)}&chat_id=${encodeURIComponent(chatId)}`);
@@ -889,6 +911,7 @@
     $("room-form").addEventListener("submit", createRoom);
     $("task-form").addEventListener("submit", createTask);
     $("close-room").addEventListener("click", closeRoom);
+    $("archive-room").addEventListener("click", archiveRoom);
     els.drainService.addEventListener("click", drainService);
     els.taskSearch.addEventListener("input", (event) => { state.taskSearch = event.target.value; renderTasks(state.selectedRoom?.tasks || []); });
     els.taskFilter.addEventListener("change", (event) => { state.taskFilter = event.target.value; renderTasks(state.selectedRoom?.tasks || []); });

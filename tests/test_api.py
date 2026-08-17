@@ -162,9 +162,11 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIsInstance(body["rooms"], list)
 
+        # 角色只读列表免 Token 可见，且不泄露 token_hash
         status, body = self.request("GET", "/v1/roles")
-        self.assertEqual(status, 401)
-        self.assertEqual(body["error"]["code"], "unauthorized")
+        self.assertEqual(status, 200)
+        worker = next(role for role in body["roles"] if role["role_id"] == "worker")
+        self.assertNotIn("token_hash", worker)
         status, body = self.request("GET", "/v1/roles", headers={"Authorization": "Bearer dispatch"})
         self.assertEqual(status, 200)
         worker = next(role for role in body["roles"] if role["role_id"] == "worker")

@@ -5,7 +5,6 @@ import mimetypes
 import re
 import threading
 import uuid
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -50,6 +49,9 @@ class MeetingRoomRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._handle("POST")
+
+    def do_DELETE(self) -> None:
+        self._handle("DELETE")
 
     def _handle(self, method: str) -> None:
         request_id = self.headers.get("X-Request-ID") or f"req_{uuid.uuid4().hex}"
@@ -150,6 +152,12 @@ class MeetingRoomRequestHandler(BaseHTTPRequestHandler):
             self._require_dispatcher(role_token)
             self._require_mutation_headers(idempotency_key)
             return self.server.control_api.close_room(match.group(1), request_id, idempotency_key)
+
+        match = re.fullmatch(r"/v1/rooms/([^/]+)/archive", path)
+        if method == "POST" and match:
+            self._require_dispatcher(role_token)
+            self._require_mutation_headers(idempotency_key)
+            return self.server.control_api.archive_room(match.group(1), request_id, idempotency_key)
 
         match = re.fullmatch(r"/v1/rooms/([^/]+)", path)
         if method == "GET" and match:
@@ -264,10 +272,9 @@ class MeetingRoomRequestHandler(BaseHTTPRequestHandler):
             raise ServiceError("Idempotency-Key is required", code="missing_idempotency_key", status_code=400)
 
     def _require_role_token(self, token: str | None) -> None:
-        if self.server.service.config.role_auth_by_name:
-            return
-        if not token:
-            raise ServiceError("role Bearer token is required", code="missing_authorization", status_code=401)
+        # role_auth_by_name 开启时只按 X-Role-ID 鉴权；否则要求 Bearer token。
+        if not self.service.config.role_auth_by_name and not token:
+            raise ServiceError("Authorization Bearer token is required", code="unauthorized", status_code=401)
 
     def _required_role_id(self) -> str:
         role_id = self.headers.get("X-Role-ID")

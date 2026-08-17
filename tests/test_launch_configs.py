@@ -92,6 +92,14 @@ class LaunchConfigServiceTest(unittest.TestCase):
         with self.assertRaises(ValidationServiceError):
             self.service.create_launch_config({"name": "x", "launch_method": "unknown"}, "cg1")
 
+    def test_dsh_launch_method_accepted(self):
+        config = self.service.create_launch_config(
+            {"name": "dsh-main", "launch_method": "dsh", "model": "deepseek-v4-flash", "api_key": "sk-dsh-key1234"},
+            "dsh-cfg-1",
+        ).body["launch_config"]
+        self.assertEqual(config["launch_method"], "dsh")
+        self.assertEqual(config["api_key"], "sk****1234")
+
     def test_role_registration_binds_config_and_rejects_missing(self):
         config = self.service.create_launch_config({"name": "claude-main", "launch_method": "claude"}, "cr1").body["launch_config"]
         role = self.service.register_role(

@@ -19,11 +19,10 @@ class ControlAPI:
         return self.service.list_rooms(request_id)
 
     def list_roles(self, request_id: str, authorization: str | None) -> ServiceResponse:
-        self.service._authenticate_dispatcher(authorization)
+        # 角色只读列表对 looker 免 Token 可见；注册等写操作仍需 dispatcher Bearer。
         return self.service.list_roles(request_id)
 
     def get_role(self, role_id: str, request_id: str, authorization: str | None) -> ServiceResponse:
-        self.service._authenticate_dispatcher(authorization)
         return self.service.get_role(role_id, request_id)
 
     def register_role(self, body: Any, request_id: str, authorization: str | None) -> ServiceResponse:
@@ -79,3 +78,6 @@ class ControlAPI:
 
     def close_room(self, room_id: str, request_id: str, idempotency_key: str) -> ServiceResponse:
         return self.service.close_room(room_id, request_id, idempotency_key=idempotency_key)
+
+    def archive_room(self, room_id: str, request_id: str, idempotency_key: str) -> ServiceResponse:
+        return self.service.archive_room(room_id, request_id, idempotency_key=idempotency_key)
